@@ -9,7 +9,9 @@ G/webapp_runs (or WEBAPP_RUNS). "The SIF" below is the agent's sandbox: G/sif/ha
   topics   envs/web     video topics            frames/topics.json (rosbag input; skipped for a video and
                                                 a Stray Scanner capture)
   frames   envs/web     video analyze           frames/meta.json
-  extract  envs/web     video extract           every pool frame in scene/images
+  extract  envs/web     video extract           every pool frame in scene/images; with job.json "undistort",
+                                                pinhole frames and frames/undistort.json of the job's
+                                                calibration (a new calibration makes it stale)
   masks    envs/sam3seg sam3_masks              scene/sam3_<slug>/sam3.json, >= 2 frames masked
   prep     envs/sam3d   mvsam3d prep            pool/prep.json
   da3      envs/da3     mvsam3d da3             pool/da3_output.npz with every pool view
@@ -21,14 +23,25 @@ G/webapp_runs (or WEBAPP_RUNS). "The SIF" below is the agent's sandbox: G/sif/ha
   sam3d    envs/sam3d   mvsam3d sam3d           run/pose.json
   vomp     envs/vomp11  physics/vomp_run.py     run/vomp/summary.json (whole canonical object)
   place    envs/sam3d   mvsam3d place           run/placement.json
+  propose  envs/sam3d   parts.stage propose     run/proposal.json (skipped for a rigid object); it takes
+                                                the job's key unless the parts mode is "user"
+           (a "vlm_edit" job pauses here for review until the user confirms the list, whatever
+           auto_continue says; a retry after a cancel stops here again)
+  parts    envs/sam3seg part_masks, then        run/parts.json, written last (skipped for a rigid object);
+           envs/sam3d   parts.stage vote, split a job that skips the split runs "whole" in place of the
+                        (Blender in the SIF)    part masks and the vote
+                        and finish
   agent    envs/sam3d   agent_step --agent A    agent/result.json (skipped below 0.5 mask IoU, or when
                         --lidar-geometry M
-                                                the job's agent is "none"); it refines posed.glb (600 s),
-                                                with repair rounds after the host's check of each
-                                                candidate (harpor.agent.validate)
+                                                the job's agent is "none"); it refines posed.glb (BUDGET_S),
+                                                or gives the parts of an articulated job their joints
+                                                (ARTICULATED_BUDGET_S), with repair rounds after the host's
+                                                check of each candidate (harpor.agent.validate; for joints it
+                                                runs MuJoCo in envs/mujoco: HARPOR_MUJOCO, and the judge)
   align    envs/sam3d   physics_auto align      physics/aligned.json and physics/summary.json: the final
                                                 mesh upright, in frame S, and VoMP's materials moved onto
-                                                it for the mass, the COM and the inertia
+                                                it (onto each link of an articulated object) for the mass,
+                                                the COM and the inertia
   estimate envs/sam3d   estimate_step           "estimate" in physics/summary.json, and
                         --agent A               physics/estimate_views.jpg: the job's model gives the
                                                 friction in one request
@@ -52,11 +65,12 @@ from pathlib import Path
 from harpor.fileio import read_json
 
 NAMES = ["topics", "frames", "extract", "masks", "prep", "da3", "lidar", "select", "sam3d", "vomp", "place",
-         "agent", "align", "estimate", "mjcf", "usd", "urdf", "turntable", "package"]
-GPU = ("masks", "da3", "sam3d", "vomp", "agent", "turntable")
+         "propose", "parts", "agent", "align", "estimate", "mjcf", "usd", "urdf", "turntable", "package"]
+GPU = ("masks", "da3", "sam3d", "vomp", "parts", "agent", "turntable")
 # The stages whose failure leaves the job usable, each with the words that start its warning: the build goes on.
 OPTIONAL = {"turntable": "360 video"}
 REVIEW_AFTER = "select"
+PARTS_AFTER = "propose"  # an unconfirmed "vlm_edit" part list pauses the job here (pause_after)
 STAGES = [{"name": n, "gpu": n in GPU} for n in NAMES]
 CODE = Path(__file__).resolve().parents[2]  # the repo root, which Config.code defaults to
 
@@ -68,12 +82,14 @@ STAGE_A_ENV = ('HF_HOME=$G/.cache/huggingface TORCH_HOME=$G/.cache/torch TORCH_E
                'CPATH=$G/envs/sam3d/targets/x86_64-linux/include '
                'LIBRARY_PATH=$G/envs/sam3d/targets/x86_64-linux/lib:$G/envs/sam3d/lib PATH=$G/envs/sam3d/bin:$PATH')
 SAM3_ENV = "HF_HOME=$G/.cache/huggingface"
+MUJOCO_ENV = "HARPOR_MUJOCO=$G/envs/mujoco/bin/python"  # the interpreter of the host's MuJoCo check of a joint
 VOMP_ACTIVATE = 'eval "$($G/tools/micromamba shell hook -s bash)"; micromamba activate $G/envs/vomp11'
 VOMP_ENV = ('CUDA_HOME=$CONDA_PREFIX HF_HOME=$G/.cache/huggingface TORCH_HOME=$G/.cache/torch '
             'TORCH_EXTENSIONS_DIR=$G/.cache/torch_extensions_vomp11 OMP_NUM_THREADS=${OMP_NUM_THREADS:-16} '
             'CPATH=$CONDA_PREFIX/targets/x86_64-linux/include LIBRARY_PATH=$CONDA_PREFIX/targets/x86_64-linux/lib:$CONDA_PREFIX/lib')
 MARKERS = {"topics": "frames/topics.json", "frames": "frames/meta.json", "prep": "pool/prep.json",
-           "sam3d": "run/pose.json", "place": "run/placement.json", "agent": "agent/result.json",
+           "sam3d": "run/pose.json", "place": "run/placement.json", "propose": "run/proposal.json",
+           "parts": "run/parts.json", "agent": "agent/result.json",
            "align": "physics/aligned.json", "vomp": "run/vomp/summary.json", "turntable": "turntable/turntable.json",
            "package": "results.zip"}
 MIN_IOU = 0.5
@@ -82,9 +98,14 @@ MIN_IOU = 0.5
 AGENTS = ("astra", "opus", "fable", "none")
 KEYED = ("agent", "estimate")  # the stages that take the API key of the job's agent (needs_key)
 NO_KEY_SKIP = "turned off: the friction needs the job's model and API key"
+STAGE = {"status": "pending", "started": None, "ended": None, "returncode": None, "note": None}  # a stage not yet run
+ADDED = ("propose", "parts")  # the stages that came back after jobs without them were made (job)
 NO_KEY_SKIPPED = ("estimate", "mjcf", "usd", "urdf")  # the stages that a job without an agent skips (NO_KEY_SKIP)
 PROVIDER = {"astra": "OpenAI", "opus": "Anthropic", "fable": "Anthropic"}  # whose API key each agent takes
 KEY_VAR = {"astra": "OPENAI_API_KEY", "opus": "ANTHROPIC_API_KEY", "fable": "ANTHROPIC_API_KEY"}  # the key file's line
+# job.json "parts" "mode": the job's VLM lists the parts, the VLM proposes and the user edits, or the user types them
+PARTS_MODES = ("vlm", "vlm_edit", "user")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")  # = harpor.agent.tools.EFFORTS, Claude's effort levels
 
 
 @dataclass
@@ -104,8 +125,13 @@ def config_from_env():
 
 
 def job(job_dir):
-    """job.json of the job folder."""
-    return json.loads((Path(job_dir) / "job.json").read_text())
+    """job.json of the job folder. A job made while the parts stages were out of the code (from commit f6e72c4 to
+    2026-11-25) has no record of them (ADDED), and they read as pending. Any other missing record stays an error."""
+    j = json.loads((Path(job_dir) / "job.json").read_text())
+    if isinstance(j.get("stages"), dict):
+        for name in ADDED:
+            j["stages"].setdefault(name, dict(STAGE))
+    return j
 
 
 def _json(path):
@@ -124,6 +150,38 @@ GEOMETRY_MODES = ("off", "inspect", "sculpt")  # = harpor.agent.lidar_geometry.M
 GEOMETRY_DEFAULT = "inspect"  # job.json lidar_geometry of a record without it (= lidar_geometry.DEFAULT_MODE)
 
 
+def articulated(job):
+    """True when the job builds an articulated object (job.json "articulated"). A run folder without job.json
+    gives {} here (physics_auto) and is not articulated."""
+    return job.get("articulated") is True
+
+
+def parts_mode(job):
+    """Who lists the parts (job.json "parts" "mode", PARTS_MODES; default "vlm"). A job without an agent
+    has no VLM, so its mode is "user". ValueError for an unknown mode."""
+    mode = (job.get("parts") or {}).get("mode") or "vlm"
+    if mode not in PARTS_MODES:
+        raise ValueError(f"the parts mode is one of {', '.join(PARTS_MODES)}")
+    return "user" if agent(job) == "none" else mode
+
+
+def split(job):
+    """False when the job skips the split of the mesh into parts (job.json "parts" "split" false): the parts
+    stage then makes one part object of the whole mesh, and the agent cuts every part of the list itself."""
+    return (job.get("parts") or {}).get("split", True) is not False
+
+
+def effort(job):
+    """job.json's "effort": None, each model's own (agent_step.EFFORT for a Claude session, xhigh for Codex, and
+    harpor.agent.vlm.EFFORT for one request), or one of EFFORTS. The agent session, the part list, the friction
+    estimate and the judge take it; a Codex session runs at xhigh whatever it says (codex/config.toml). ValueError
+    for anything else."""
+    e = job.get("effort")
+    if e is None or (isinstance(e, str) and e in EFFORTS):
+        return e
+    raise ValueError(f"effort is one of {', '.join(EFFORTS)}")
+
+
 def lidar_geometry(job):
     """job.json's "lidar_geometry": off, inspect or sculpt, GEOMETRY_DEFAULT for an older record without it.
     ValueError for anything else."""
@@ -140,10 +198,21 @@ def turntable(job):
     return job["turntable"] is True
 
 
+UNDISTORT_VERSION = 1  # of frames/undistort.json (video extract)
+
+
+def undistort(job):
+    """True when the extract stage undistorts the pool frames with the calibration's K, D and distortion model
+    (job.json "undistort"; false for an older record without it)."""
+    return job.get("undistort") is True
+
+
 def needs_key(stage, job):
-    """True when the stage takes the API key of the job's agent: the agent and estimate stages (KEYED), unless the
-    job has no agent."""
-    return stage in KEYED and agent(job) != "none"
+    """True when the stage takes the API key of the job's agent: the agent and estimate stages (KEYED), and the
+    propose stage of an articulated job whose VLM lists the parts; never when the job has no agent."""
+    if agent(job) == "none":
+        return False
+    return stage in KEYED or (stage == "propose" and articulated(job) and parts_mode(job) != "user")
 
 
 def command(stage, job, cfg, key_file=None):
@@ -193,20 +262,36 @@ def command(stage, job, cfg, key_file=None):
         step = run + '$G/envs/{}/bin/python -m harpor.webapp.turntable {} --job "$J"'
         lines += ['rm -rf "$J/turntable"', f"export {STAGE_A_ENV}",
                   step.format("sam3d", "render") + sif, step.format("web", "encode")]
+    elif stage == "parts":
+        # One script in two envs: SAM 3 part masks in envs/sam3seg, then the vote, the split (Blender in the
+        # agent's SIF) and parts.json, the done marker, in envs/sam3d. The old marker is removed first.
+        # A job that skips the split (split) runs no part masks and no vote: whole makes the mesh one part.
+        stage_cmd = run + '$G/envs/sam3d/bin/python -m harpor.parts.stage {} --job "$J"'
+        lines.append('rm -f "$J/run/parts.json" "$J/run/parts.glb"')
+        if split(job):
+            lines += [f"export {SAM3_ENV}",
+                      run + '$G/envs/sam3seg/bin/python -m harpor.stage_a.part_masks --run "$J/run" '
+                            '--proposal "$J/run/proposal.json" --out "$J/run/parts/sam3"']
+        lines += [f"export {STAGE_A_ENV}", stage_cmd.format("vote" if split(job) else "whole"),
+                  stage_cmd.format("split") + sif, stage_cmd.format("finish")]
     else:
         lines.append(f"export {STAGE_A_ENV}")
         py = "$G/envs/da3/bin/python" if stage == "da3" else "$G/envs/sam3d/bin/python"
         keyed = f" --key-file {q(str(key_file))} --agent {agent(job)}" if key else ""
+        keyed += f" --effort {effort(job)}" if key and effort(job) else ""
         args = {"prep": f'-m harpor.stage_a.mvsam3d prep --scene "$J/scene" --mask-prompt sam3_{job["slug"]} --out "$J/pool"',
                 "da3": '-m harpor.stage_a.mvsam3d da3 --da3-root $G/Depth-Anything-3 --out "$J/pool"',
                 "sam3d": '-m harpor.stage_a.mvsam3d sam3d --mv-root $G/MV-SAM3D --sam3d-root $G/sam-3d-objects --out "$J/run"',
                 "place": '-m harpor.stage_a.mvsam3d place --out "$J/run"',
+                "propose": '-m harpor.parts.stage propose --job "$J"' + keyed,
                 "agent": '-m harpor.webapp.agent_step --job "$J"' + sif + keyed
                          + f" --lidar-geometry {lidar_geometry(job)}",
                 "align": '-m harpor.webapp.physics_auto align --job "$J"',
                 "estimate": '-m harpor.webapp.estimate_step --job "$J"' + keyed}[stage]
         if stage == "prep":  # a view that lost its mask must not stay in the pool from an earlier prep
             lines.append('rm -rf "$J/pool/input" "$J/pool/masks" "$J/pool/prep.json"')
+        if stage == "agent" and articulated(job):  # the host's check of a joint runs MuJoCo (harpor.agent.validate)
+            lines.append(f"export {MUJOCO_ENV}")
         lines.append(run + f"{py} {args}")
     return ["bash", "-c", "\n".join(lines)], str(cfg.code), env
 
@@ -221,9 +306,16 @@ def done(stage, job_dir):
         return isinstance(rec, dict) and "estimate" in rec and (J / "physics" / "estimate_views.jpg").is_file()
     if stage in MARKERS:
         return (J / MARKERS[stage]).is_file()
-    if stage == "extract":
+    if stage == "extract":  # undistorted frames are stale after an upload or delete of the calibration
         names = (_json(J / "frames" / "pool.json").get("names") or {}).values()
-        return bool(names) and all((J / "scene" / "images" / f"{n}.png").is_file() for n in names)
+        if not (bool(names) and all((J / "scene" / "images" / f"{n}.png").is_file() for n in names)):
+            return False
+        meta = _json(J / "job.json")
+        if not undistort(meta):
+            return True
+        rec = _json(J / "frames" / "undistort.json")
+        return rec.get("version") == UNDISTORT_VERSION and \
+            rec.get("calibration_sha256") == (meta.get("calibration") or {}).get("sha256")
     if stage == "masks":
         return (J / "scene" / f"sam3_{job(J)['slug']}" / "sam3.json").is_file()
     if stage == "da3":  # kept across mask changes, so it must still cover every view prep made
@@ -300,14 +392,17 @@ def guard(stage, job_dir):
 
 def skip(stage, job_dir):
     """The reason to skip a stage, else None: topics for a video and a Stray Scanner capture, lidar without
-    LiDAR, the agent when the job has none or on a poor Stage A placement, estimate, mjcf, usd and urdf when the
-    job has no agent (NO_KEY_SKIP: the friction comes from the job's model), and turntable unless the job asks for
-    the 360 video."""
+    LiDAR, propose and parts for a rigid object, the agent when the job has none or on a poor Stage A placement
+    (unless job.json has ignore_low_iou true, which lets the agent repair a poor mesh),
+    estimate, mjcf, usd and urdf when the job has no agent (NO_KEY_SKIP: the friction comes from the job's model),
+    and turntable unless the job asks for the 360 video."""
     job = _json(Path(job_dir) / "job.json")
     if stage == "topics":
         return {"rosbag": None, "stray": "Stray Scanner capture"}.get(source(job)["kind"], "video input")
     if stage == "lidar":
         return None if lidar(job) else "turned off: no LiDAR"
+    if stage in ("propose", "parts"):
+        return None if articulated(job) else "turned off: rigid object"
     if stage == "turntable":
         return None if turntable(job) else "turned off"
     if stage in NO_KEY_SKIPPED:
@@ -315,11 +410,33 @@ def skip(stage, job_dir):
     if stage != "agent":
         return None
     if agent(job) == "none":
-        return "turned off: physics uses the Stage A mesh"
+        return ("turned off: without the agent the parts get no joints, and the job makes no physics files"
+                if articulated(job) else "turned off: physics uses the Stage A mesh")
     iou = _json(Path(job_dir) / "run" / "placement.json").get("check", {}).get("mean_mask_iou")
-    if iou is not None and iou < MIN_IOU:
-        return f"Stage A mean mask IoU {iou:.2f} is below {MIN_IOU}; physics uses run/posed.glb"
+    if iou is not None and iou < MIN_IOU and not job.get("ignore_low_iou"):
+        return f"Stage A mean mask IoU {iou:.2f} is below {MIN_IOU}; physics uses " + \
+            ("run/parts.glb, whose parts get no joints" if articulated(job) else "run/posed.glb")
     return None
+
+
+def pause_after(stage, job_dir):
+    """True when the job stops for review after the stage: after propose, while run/proposal.json holds the
+    VLM's list from mode "vlm_edit" (its "source" and "mode") and the user has not confirmed it yet. The
+    proposal decides, not the job's agent now, so a change of agent cannot skip the check; auto_continue
+    does not matter either."""
+    J = Path(job_dir)
+    if stage != PARTS_AFTER or not articulated(_json(J / "job.json")):
+        return False
+    p = _json(J / MARKERS[stage])
+    return p.get("source") == "vlm" and p.get("mode") == "vlm_edit" and p.get("confirmed") is not True
+
+
+def waits_for_parts(job_dir, job=None):
+    """True while the job waits in review for the user to confirm or edit the VLM's part list
+    (pause_after propose). job: job.json's dict, if the caller has read it."""
+    job = job if job is not None else _json(Path(job_dir) / "job.json")
+    return job.get("status") == "review" and job["stages"][PARTS_AFTER]["status"] == "done" \
+        and pause_after(PARTS_AFTER, job_dir)
 
 
 def agent_glb(job_dir):
@@ -340,6 +457,12 @@ def agent_glb(job_dir):
 
 
 def next_glb(job_dir):
-    """The GLB for physics: the agent's deliverable (agent_glb), else run/posed.glb."""
+    """The GLB for physics: the agent's deliverable (agent_glb), else run/parts.glb for an articulated
+    job whose parts stage made it (its parts have no joints), else run/posed.glb."""
     J = Path(job_dir)
-    return agent_glb(J) or J / "run" / "posed.glb"
+    glb = agent_glb(J)
+    if glb is not None:
+        return glb
+    if articulated(_json(J / "job.json")) and (J / "run" / "parts.glb").is_file():
+        return J / "run" / "parts.glb"
+    return J / "run" / "posed.glb"

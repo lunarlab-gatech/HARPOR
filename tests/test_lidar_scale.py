@@ -1112,3 +1112,40 @@ def test_read_calibration_without_ruamel(monkeypatch):
             L.read_calibration(billion_laughs())
         with pytest.raises(ValueError, match="nests lists and maps"):
             L.read_calibration("[" * 30000 + "]" * 30000)
+
+
+def test_undistort_map_sends_each_pinhole_pixel_to_its_fisheye_pixel():
+    """A point's pinhole pixel (K_out), looked up in the map, lands on the pixel where the fisheye camera sees it."""
+    W, H = 320, 260
+    K = np.array([[150.0, 0.2, 161.0], [0.0, 149.0, 128.5], [0.0, 0.0, 1.0]])
+    D = [0.02, -0.01, 0.003, -0.0005]
+    K_out = L.pinhole_like(K, (W, H))
+    assert np.allclose(K_out, [[149.5, 0, 159.5], [0, 149.5, 129.5], [0, 0, 1]])
+    us, vs = L.undistort_map(K, D, "equidistant", (W, H), K_out, (W, H))
+    assert us.shape == vs.shape == (H, W) and us.dtype == np.float32
+    rng = np.random.default_rng(3)
+    X = np.c_[rng.uniform(-0.8, 0.8, 200), rng.uniform(-0.7, 0.7, 200), np.ones(200)] * rng.uniform(0.5, 3, (200, 1))
+    pu, pv = K_out[0, 0] * X[:, 0] / X[:, 2] + K_out[0, 2], K_out[1, 1] * X[:, 1] / X[:, 2] + K_out[1, 2]
+    fu, fv, _, ok = L.project(X, K, D, "equidistant", (W, H))
+    inside = ok & (pu > 1) & (pu < W - 2) & (pv > 1) & (pv < H - 2)
+    assert inside.sum() > 150
+    mu = L.bilinear(us.astype(float), pu[inside], pv[inside])
+    mv = L.bilinear(vs.astype(float), pu[inside], pv[inside])
+    assert np.abs(mu - fu[inside]).max() < 0.05 and np.abs(mv - fv[inside]).max() < 0.05
+    # The pinhole's centre is the fisheye's principal point, and its corners reach past the fisheye's field: NaN.
+    assert abs(us[H // 2, W // 2] - L.project([[0.0, (H // 2 - 129.5) / 149.5, 1.0]], K, D,
+                                                        "equidistant", (W, H))[0][0]) < 0.6
+    wide = L.pinhole_like(np.diag([40.0, 40.0, 1.0]) + [[0, 0, 160], [0, 0, 130], [0, 0, 0]], (W, H))
+    us2, _ = L.undistort_map(K, D, "equidistant", (W, H), wide, (W, H))
+    assert np.isnan(us2[0, 0]) and np.isfinite(us2[H // 2, W // 2])
+
+
+def test_remap_samples_bilinearly_and_blacks_out_the_rest():
+    img = (np.arange(6 * 8 * 3) % 251).astype(np.uint8).reshape(6, 8, 3)
+    v, u = np.mgrid[0:6, 0:8].astype(np.float32)
+    assert np.array_equal(L.remap(img, u, v), img)  # the identity
+    out = L.remap(img, u + 0.5, v)
+    assert np.array_equal(out[:, :7], np.rint((img[:, :7].astype(float) + img[:, 1:].astype(float)) / 2).astype(np.uint8))
+    assert (out[:, 7] == 0).all()  # past the last pixel centre
+    gray = L.remap(img[..., 0], np.full((2, 2), np.nan, np.float32), np.zeros((2, 2), np.float32))
+    assert gray.shape == (2, 2) and (gray == 0).all()

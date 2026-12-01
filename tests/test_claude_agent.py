@@ -286,7 +286,7 @@ def test_system_prompt_is_the_work_folder_manual():
         assert fact in s
     from harpor.agent import tools
 
-    for verdict in tools.VERDICTS:  # every verdict that finish takes is named for the model
+    for verdict in {v for vs in tools.VERDICTS.values() for v in vs}:  # every verdict that finish takes is named
         assert f"`{verdict}`" in s, verdict
     assert len(s) > 3000  # above the 512-token minimum for a cache entry
     assert "An image larger than 2576 px on its long side is shown downscaled." in s and "1568" not in s

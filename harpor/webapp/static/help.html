@@ -26,10 +26,12 @@
     <li><a href="#topics">Camera topics of a rosbag</a></li>
     <li><a href="#settings">Build settings</a></li>
     <li><a href="#review">Review the views</a></li>
+    <li><a href="#parts">Parts of an articulated object</a></li>
     <li><a href="#agent">The agent and API keys</a></li>
     <li><a href="#lidar">Metric scale and LiDAR</a></li>
     <li><a href="#inputs">Inputs tab</a></li>
     <li><a href="#results">Results</a></li>
+    <li><a href="#joints">Joints and links</a></li>
     <li><a href="#physics">Mass, materials and friction</a></li>
     <li><a href="#downloads">Downloads</a></li>
     <li><a href="#demos">Demos</a></li>
@@ -41,18 +43,21 @@
 <section id="about">
 <h2>About HARPOR</h2>
 <p>HARPOR turns a phone video, a rosbag or a Stray Scanner capture of one object into models for simulation. The
-  object is one rigid body. You get:</p>
+  object is one rigid body, or an articulated object with parts that move, such as doors, drawers or a lid. You
+  get:</p>
 <ul>
   <li>meshes of the object, as it stood in the capture and turned upright;</li>
+  <li>its parts and their joints, when it has moving parts;</li>
   <li>its mass, materials and friction;</li>
   <li>MuJoCo, USD and URDF models.</li>
 </ul>
 <p>Each job builds one object from one capture. The build picks sharp frames, masks the object with SAM 3, estimates
   depth with Depth Anything 3 (DA3), chooses the views, makes a mesh with MV-SAM3D and fits it to the masks. VoMP
   predicts the materials right after the mesh is made, before the agent edits it. An agent then refines the mesh's
-  geometry and appearance. After the mesh is turned upright, the app moves VoMP's materials onto it for the mass, and
-  the job's model estimates the friction from photos. <a href="#status">Job status and the log</a> lists every
-  stage.</p>
+  geometry and appearance. For an articulated object, the build first lists the parts and splits the mesh into them,
+  and the agent gives the parts their joints. After the mesh is turned upright, the app moves VoMP's materials onto it
+  for the mass, and the job's model estimates the friction from photos. <a href="#status">Job status and the log</a>
+  lists every stage.</p>
 </section>
 
 
@@ -103,8 +108,9 @@
     <tr><td><span class="badge running">running</span></td><td>The build runs, and the badge names the stage. You can
       close the page.</td><td>Log</td></tr>
     <tr><td><span class="badge review">needs review</span></td><td>The build stopped for you: after the view
-      selection, or because it needs the API key again. Check the views, then press Build: see
-      <a href="#review">Review the views</a>.</td><td>Inputs</td></tr>
+      selection, after the part list (the badge then says Part list waiting), or because it needs the API key
+      again. Check the views or the part list, then press Build: see <a href="#review">Review the views</a> and
+      <a href="#parts">Parts of an articulated object</a>.</td><td>Inputs</td></tr>
     <tr><td><span class="badge done">done</span></td><td>The build made all its results.</td><td>Results</td></tr>
     <tr><td><span class="badge failed">failed</span></td><td>A stage failed, and the error box gives the reason. Check
       the log, then Retry: see <a href="#troubleshooting">Troubleshooting</a>.</td><td>Log</td></tr>
@@ -112,13 +118,14 @@
       see <a href="#retry">Retry, cancel and build again</a>.</td><td>Log</td></tr>
   </tbody>
 </table>
-<p>The waiting panels (camera topic, review, LiDAR failure) show above the tabs.</p>
+<p>The waiting panels (camera topic, review, part list, LiDAR failure) show above the tabs.</p>
 
 <h3>The Log tab</h3>
 <p>The first line counts the build stages that are done or failed, and names the one that runs. Under it, each stage
   shows its name, what it does, GPU when it runs on the GPU, its status and its time. A stage that does not apply is
-  skipped, and its note says why, such as turned off. When the job finishes, Total under the stages gives
-  the sum of their times. Time in the queue or waiting for a review is not counted.</p>
+  skipped, and its note says why, such as turned off: rigid object. When the job finishes, Total under the stages gives
+  the sum of their times. Time in the queue or waiting for a review is not counted. For an articulated object the
+  agent stage says agent sets the joints.</p>
 <p>While the job runs, the live log of the running stage shows next to the stages. After the job stops, click a
   stage's name to see its log. Full log opens the whole log file in a new tab.</p>
 <table>
@@ -136,7 +143,12 @@
     <tr><td><code>sam3d</code></td><td>Makes the mesh with MV-SAM3D.</td><td>GPU</td></tr>
     <tr><td><code>vomp</code></td><td>Predicts the object's materials with VoMP.</td><td>GPU</td></tr>
     <tr><td><code>place</code></td><td>Fits the mesh's pose and scale to the masks.</td><td></td></tr>
-    <tr><td><code>agent</code></td><td>The agent refines the mesh, and the app checks each result.</td><td>GPU</td></tr>
+    <tr><td><code>propose</code></td><td>For an articulated object: the job's model lists the moving parts, their joints and their
+      ranges from a photo, or you type the list.</td><td></td></tr>
+    <tr><td><code>parts</code></td><td>For an articulated object: SAM 3 finds each part in the views, a face vote splits the mesh,
+      and Blender cuts it into one piece per part.</td><td>GPU</td></tr>
+    <tr><td><code>agent</code></td><td>The agent refines the mesh, or gives the parts of an articulated object their joints, and the app
+      checks each result.</td><td>GPU</td></tr>
     <tr><td><code>align</code></td><td>Turns the mesh upright and transfers materials to recompute mass and
       inertia.</td><td></td></tr>
     <tr><td><code>estimate</code></td><td>The job's model estimates the friction. It needs the API key.</td><td></td></tr>
@@ -148,7 +160,8 @@
   </tbody>
 </table>
 <p><code>topics</code> and <code>frames</code> read the input. The others are the build stages. The agent stage has a time budget: see
-  <a href="#agent">The agent and API keys</a>. The agent and estimate stages use the API key. With the agent set to
+  <a href="#agent">The agent and API keys</a>. The agent and estimate stages use the API key. So does the propose
+  stage when the job's model lists the parts. For a rigid object, propose and parts are skipped. With the agent set to
   None, the job has no key, so the estimate, mjcf, usd and urdf stages are skipped: see
   <a href="#physics">Mass, materials and friction</a>.</p>
 </section>
@@ -191,8 +204,15 @@
     it is the first photo that the job's model sees when it estimates the friction. You can change it in the
     review.</dd>
   <dt>Agent</dt>
-  <dd>The model that refines the mesh and estimates the friction. See <a href="#agent">The agent and API
-    keys</a>.</dd>
+  <dd>The model that refines the mesh, or gives the parts of an articulated object their joints, and estimates the
+    friction. See <a href="#agent">The agent and API keys</a>.</dd>
+  <dt>Effort</dt>
+  <dd>Shows for Claude Opus 5.5 and Claude Fable 5.2: how much the model thinks before it answers, from low to max.
+    Default leaves each model its own effort. See <a href="#agent">The agent and API keys</a>.</dd>
+  <dt>Articulated object (has moving parts)</dt>
+  <dd>Off at first. Turn it on for an object with parts that move, such as doors, drawers or a lid. Its box then asks
+    who lists the parts (Part list), holds the list that you type, and offers Skip the split. See
+    <a href="#parts">Parts of an articulated object</a>.</dd>
   <dt>Use LiDAR for metric scale</dt>
   <dd>See <a href="#lidar">Metric scale and LiDAR</a>.</dd>
   <dt>Make a 360 video</dt>
@@ -294,10 +314,71 @@
   <a href="#lidar">Metric scale and LiDAR</a>.</p>
 </section>
 
+<section id="parts">
+<h2>Parts of an articulated object</h2>
+<p>An articulated object has parts that move, such as doors, drawers or a lid. Turn on Articulated object in the
+  Settings tab for such an object. The build then lists its parts (the propose stage), splits the mesh into them (the
+  parts stage), and the agent gives the parts their joints. For a rigid object, these two stages are skipped.</p>
+<p>When the agent stage is skipped (a low mask IoU), the parts are split but get no joints, so physics welds them into one body. When the agent is None, the parts get no joints either, and the job has no friction estimate, so it makes no MJCF, USD or URDF file.</p>
+
+<h3>The part list</h3>
+<p>Part list says who lists the moving parts. The VLM is the job's model, the same one as the agent, with the same API
+  key, and it looks at view 0. For each part it gives the name, the parent, the joint, how many there are, where the
+  hinge or slide is and how far the part moves.</p>
+<ul>
+  <li><b>VLM</b>: the VLM lists the parts, and the build goes on.</li>
+  <li><b>VLM, then I check</b>: the build stops after the VLM lists the parts, so you can check the list. It stops
+    there whatever Review views before building says. Until then, the line under the job's status says It pauses for
+    the part list.</li>
+  <li><b>I type them</b>: you type the list in the Settings tab. With the agent set to None, this is the only choice,
+    since there is no VLM.</li>
+</ul>
+<p>In the box Parts, one per line, write each part on its own line, as name &gt; parent : joint. For example:</p>
+<pre>cabinet body
+door &gt; cabinet body : revolute
+drawer x3 &gt; cabinet body : prismatic</pre>
+<ul>
+  <li>The first line is the base. It has no parent, and it does not move.</li>
+  <li><code>revolute</code>: the part turns about a hinge or an axle, like a door or a lid.</li>
+  <li><code>prismatic</code>: the part slides, like a drawer.</li>
+  <li><code>fixed</code>: the part does not move on its parent.</li>
+  <li><code>unknown</code>: you cannot tell. A part without a joint is unknown too.</li>
+  <li><code>drawer x3</code> means three identical drawers. A count is 1 to 8.</li>
+</ul>
+<p>A list has 1 to 12 parts. A name has at most 40 characters and differs from the other names and from the object's
+  name, so call the main body, for example, cabinet body. A parent is a name of the list. Start refuses a list that
+  breaks a rule, and says why. The joint in the list is a guess: the agent sets the joints.</p>
+<p><b>Skip the split</b> is a separate choice. Usually SAM 3 masks split the mesh into the parts of the list before
+  the agent runs. With this box ticked, the agent gets the mesh as one piece and cuts every part out of it itself. It
+  needs an agent, so the box is grayed out with the agent set to None. Use it to compare with the split on the same
+  object.</p>
+
+<h3>Check the part list</h3>
+<p>With VLM, then I check, the job stops at the Part list panel. It shows view 0 with the object's SAM 3 mask, the
+  VLM's list, its notes and its axis hints: a few words on where each hinge or slide is and which way the part moves.
+  Edit the list if it is wrong, then press Build. Undo edits brings back the VLM's list. A part that keeps its name and
+  joint keeps its axis hint and the range that the VLM gave it. Build with the list as the VLM gave it takes that list
+  as it is.</p>
+<p>A job that was cancelled at its list shows Back to part list. It goes back to the same list, without asking the VLM
+  again.</p>
+
+<h3>How the parts are split</h3>
+<p>SAM 3 masks each part's name in every view used, the base included. The masks vote on every face of the posed
+  mesh, and Blender cuts the mesh and fills the holes. The vote starts from every mask with a score of at least 0.4.
+  It drops the masks that lie outside the object, cover the whole object, are the union of two or more others, or
+  repeat a mask with a higher score. Part masks, in the Results tab, shows these masks, one color per part.</p>
+<p>Parts not split off, in the Results tab, lists each group of masks of a listed name that did not become a part.
+  So a name can show there and still have a part. <b>not found</b> means that no mask of the name was left in any view:
+  SAM 3 found none with a score of at least 0.4, or the vote dropped them all. Otherwise the vote gives the reason:
+  the group covers less than 0.3% of the surface, or fewer than half of the views that see it well and found the name
+  hold it. With Skip the split, every part but the base shows there, and the agent cuts it out.</p>
+</section>
+
 <section id="agent">
 <h2>The agent and API keys</h2>
 <p>The agent works on the posed mesh. It edits the mesh's geometry and appearance in Blender, and compares its renders
-  with the photos. You choose it in the Settings tab:</p>
+  with the photos. For an articulated object it works on the split parts: it gives each part its joint, and it can cut
+  out a part that the split missed. You choose it in the Settings tab:</p>
 <ul>
   <li>GPT-6.2-Astra runs through the Codex CLI. It needs an OpenAI key, which starts with sk-.</li>
   <li>Claude Opus 5.5 runs through the Anthropic API. It needs an Anthropic key, which starts with sk-ant-.</li>
@@ -310,19 +391,34 @@
 
 </ul>
 <p>GPT-6.2-Astra and Claude Opus 5.5 run at xhigh effort. Claude Fable 5.2 runs at high effort, because at xhigh its
-  turns run longer and use many more tokens. The agent has 900 s to edit the mesh. Time spent exporting GLBs does not
-  count, up to 600 s in each round. The agent is skipped when it is turned off, or when the mean mask IoU is below 0.5
-  (see <a href="#results">Results</a>). Physics then uses the posed mesh.</p>
+  turns run longer and use many more tokens. The agent has 900 s to edit the mesh, and 900 s to set the joints of an
+  articulated object. Time spent exporting GLBs or checking them with the simulate helper does not count, up to 600 s
+  in each round. The agent is skipped when it is turned off, or when the mean mask IoU is below 0.5 (see
+  <a href="#results">Results</a>). Physics then uses the posed mesh, or the split parts without joints.</p>
+
+<h3>Effort</h3>
+<p>For the Claude models, Effort in the Settings tab sets the effort of the job's model: low, medium, high, xhigh or
+  max. A higher effort thinks longer, and it takes more time and tokens. The level then holds for every request of the
+  model: the agent, the part list, the friction estimate and the judge. Default leaves each its own: the agent's
+  effort above, and high for the part list, the friction estimate and the judge. GPT-6.2-Astra's Codex session always
+  runs at xhigh, so the choice does not show for it.</p>
 
 <h3>The check and rounds</h3>
 <p>After the agent hands off a mesh, the app checks it. It checks that the agent finished, and it compares the mesh's
   surface with the original's.</p>
+<p>For an articulated object, each part of the part list that moves gets a requirement: what the model must do, such
+  as turn on its hinge or slide out. The app checks the agent's GLB against the requirements: it sweeps each hinge and
+  slide for parts that pass through each other, and it moves the parts in MuJoCo. The judge, which is the job's model,
+  then looks at frames of the simulation next to the photo and gives pass, fail or inconclusive, with its reason. A
+  judge that cannot run gives inconclusive, never pass, and the judge cannot turn a failed check into a pass.</p>
 <p>The agent works in rounds, each with a new agent that gets the last check's findings. The first round builds, in
   the 900 s above. When the check fails and the agent can fix the flaw, a repair round follows, with 450 s for a
-  repair, up to 2 repairs. The surface comparison is reported but does not fail the check. The job delivers the best
-  mesh of the rounds: a mesh whose check passed wins, then one that fixed more of the LiDAR regions, then one with the
-  larger LiDAR gain, then one that did not come from an export, then the later one. A mesh whose check did not pass is
-  delivered as needs review.</p>
+  repair, up to 2 repairs. For an articulated object, when the flaw is in the plan, such as the wrong kind of joint, a
+  planning round with 300 s to plan comes before the next repair. It writes a plan and builds nothing. The surface
+  comparison is reported but does not fail the check. The job delivers the best GLB of the rounds: a GLB whose check
+  passed wins, then one that meets the most requirements, then one that fixed more of the LiDAR regions, then one with
+  the larger LiDAR gain, then one that did not come from an export, then the later one. A GLB whose check did not pass
+  is delivered as needs review.</p>
 
 <p>LiDAR geometry (job setting lidar_geometry: off, inspect or sculpt; inspect by default). A job with LiDAR keeps the
   measured returns of its views. In inspect the agent sees them drawn on the photos and the check reports where the
@@ -350,8 +446,10 @@
   <dt>Agent</dt>
   <dd>The model that ran, or off when the agent was turned off, or skipped with the reason.</dd>
   <dt>Agent verdict</dt>
-  <dd>The agent's verdict when it called finish: complete, unchanged or needs_review. In brackets is where the result
-    came from: finish,
+  <dd>The agent's verdict when it called finish. For a refined mesh it is complete, unchanged or needs_review. For
+    the joints of an articulated object it is articulated, unchanged or needs_review: articulated means that the round
+    of the delivered GLB passed its check, and unchanged, shown as unchanged (no joints), that the parts got no joints.
+    In brackets is where the result came from: finish,
     checkpoint, export or fallback_original. A checkpoint or an export means that the session ended without a valid
     finish, so the verdict is needs review. <code>fallback_original</code> means that the agent left no valid result,
     so its input was kept.</dd>
@@ -362,12 +460,32 @@
   <dt>Limitation</dt>
   <dd>A flaw that the agent says is still in its result, written when it called finish. The agent can list at most
     3.</dd>
+  <dt>Joint changes</dt>
+  <dd>For an articulated object: the set_joint calls that set or removed a joint, which the app accepted during the
+    session. A change that the app refused does not count. Joints, the joints that the delivered GLB holds, is in
+    <a href="#joints">Joints and links</a>.</dd>
   <dt>Rounds</dt>
-  <dd>For a session in rounds: how many ran, each with its kind (build or repair) and the outcome of its
-    check, pass or fail, and the round whose GLB the job delivered. <b>no candidate
+  <dd>For a session in rounds: how many ran, each with its kind (build, repair or replan) and the outcome of its
+    check, pass or fail, and the round whose GLB the job delivered. A replan round has no check. <b>no candidate
     delivered</b> means that no round left a GLB that the app could deliver.</dd>
+  <dt>Requirements</dt>
+  <dd>For an articulated object: how many requirements the delivered GLB meets, of all of them. A part that was not
+    split off counts too: the agent is asked to cut it out of the mesh itself, and the requirement fails until it
+    has.</dd>
+  <dt>Requirement r1, r2, …</dt>
+  <dd>Each requirement with its part, its joint and the outcome of the check of the delivered GLB: <b>pass</b>;
+    <b>fail</b>, when the check found a flaw; <b>inconclusive</b>, when the check could not be done, for example when
+    MuJoCo did not run; <b>unassessed</b>, when the part was not checked. <b>not split off</b> marks a part of the
+    list that the split did not find and the agent did not create; <b>cut out by the agent</b> marks one that the
+    agent created. <b>clear from</b> gives the range of a hinge or slide in which the part passes through no other
+    part. <b>reduced</b> marks a joint that passes with less range than the part list estimated, with the angle it
+    reaches: the estimate is the part's full travel, guessed from one photo, and the joint stops where it would hit
+    another part. <b>not required</b> marks a piece of a part that the split found more often than its count.</dd>
+  <dt>Judge</dt>
+  <dd>For an articulated object: the judge's verdict on the delivered GLB, pass, fail or inconclusive, with its
+    reason. See <a href="#agent">The check and rounds</a> above.</dd>
   <dt>Surface retained</dt>
-  <dd>How much of the original surface (the posed mesh) the agent's GLB keeps: the share still
+  <dd>How much of the original surface (the posed mesh, or the split parts) the agent's GLB keeps: the share still
     there, the share as it was (the same UVs, material and facing) and the share changed (cut, remeshed, or with
     other UVs or material). A face without UVs in the original cannot be checked for those. The names of any surface
     findings follow. <b>report only</b> means that they decide nothing, since the app's limits for them are not set
@@ -461,12 +579,22 @@ time_offset_s: 0.0</pre>
 <p>The calibration is for the LiDAR topic that was chosen when you uploaded it. When you then choose another LiDAR
   topic, the line under the topic says so, and Start is refused. Choose the calibration's topic, or upload a
   calibration for the new topic.</p>
+<p>Undistort the frames with the calibration's K and D is for a bag whose camera topic holds raw images from a wide
+  or fisheye lens, such as a handheld scanner's. MV-SAM3D and Depth Anything 3 expect pinhole images. With the box on,
+  the extract stage turns each picked frame into a pinhole image of the same size, with the calibration's K, D and
+  distortion_model (plumb_bob, rational_polynomial or equidistant), and the LiDAR stage uses the new pinhole K. The
+  outer ring of a wide fisheye falls outside the pinhole image. Start refuses the box without a calibration that gives
+  K, D and distortion_model. A later change of the calibration starts the next build from extract.</p>
 <p>When you change the calibration after the scale was found, Retry starts from the lidar stage. In review, the panel
   says Calibration changed, and Build finds the scale again, then stops in review. On a done job, a warning says that
   the scale and the masses are out of date. The same happens after an update that changes how the app finds the
   scale. The panel and the warning then say that the app now finds the scale in a new way. Run lidar and later stages again runs the lidar stage and every stage
   after it, GPU stages included, and replaces the results, so it asks first. With Review views before building on, it
   stops in review after the views are selected.</p>
+<p>While a job with LiDAR waits for its part list, the calibration cannot change. Confirm the list (Build) or cancel
+  the job first. When an update changed how the app finds the scale while the list waited, the Part list panel says
+  that Build cannot confirm the list. Cancel the job, then press Retry from lidar. The job finds the scale again, and
+  the VLM lists the parts again.</p>
 <p>Run lidar and later stages again, Retry from lidar, and Build and Select again when they run the lidar stage (after
   a calibration change, for example) first check the lidar stage's settings: the bag is still on the server, the LiDAR
   topic is one of the bag's (and the calibration's, when it names one), the bag's TF links the camera to the LiDAR or a
@@ -559,6 +687,12 @@ time_offset_s: 0.0</pre>
   <dt>Refined</dt>
   <dd>The agent's GLB: the posed mesh after the agent edited it in Blender, or as it was when the verdict is unchanged.
     Physics uses it.</dd>
+  <dt>Split parts</dt>
+  <dd>For an articulated object: the posed mesh cut into parts, without joints. See
+    <a href="#parts">Parts of an articulated object</a>.</dd>
+  <dt>Parts with joints</dt>
+  <dd>The split parts as the agent delivered them, in one GLB, with the joints that it set. The title says Agent
+    result, no joints when it set none. Physics uses it.</dd>
 </dl>
 <p>The title of the agent's viewer names the model that made it. Every mesh is in view 0's camera frame, where the
   viewer's up is the camera's forward axis, so the object looks tipped over. aligned.glb, in the Downloads tab, is the
@@ -572,12 +706,42 @@ time_offset_s: 0.0</pre>
   <dt>Mask IoU</dt>
   <dd>For each view, the app draws the posed mesh from that view's camera and compares it with the SAM 3 mask: the
     shared area divided by the area of both together, from 0 to 1. The row gives the mean over the views used. Below
-    0.5, the agent is skipped, and physics uses the posed mesh.</dd>
+    0.5, the agent is skipped, and physics uses the posed mesh, or its split parts.</dd>
+  <dt>Parts</dt>
+  <dd>Parts not split off, and Part masks under the facts: see <a href="#parts">Parts of an articulated
+    object</a>.</dd>
   <dt>Agent</dt>
-  <dd>The agent's rows: see <a href="#agent">The agent and API keys</a>.</dd>
+  <dd>The agent's rows: see <a href="#agent">The agent and API keys</a>. When the agent is off for an articulated
+    object, the row says off (parts welded into one body).</dd>
+  <dt>Joints</dt>
+  <dd>Joints, Links, Base and the joint of each part: see <a href="#joints">Joints and links</a>.</dd>
   <dt>Physics</dt>
   <dd>The mass, the center of mass, the materials and the friction: see <a href="#physics">Mass, materials and
     friction</a>.</dd>
+</dl>
+</section>
+
+<section id="joints">
+<h2>Joints and links</h2>
+<p>Physics builds the MuJoCo, USD and URDF models from the GLB that the agent delivered. Each part becomes a link, and
+  each joint that the agent set becomes a joint. A part without a joint is welded to the nearest part above it in the
+  GLB's node tree, or else to the base. When the GLB has no joints, the models hold the whole object as one rigid
+  body. That happens when the agent is off or skipped, or when it delivered no joints.</p>
+<dl>
+  <dt>Joints</dt>
+  <dd>The number of joints in the GLB that the agent delivered, fixed joints included. With 0, physics welds the parts
+    into one body. A ? means that the app could not read the GLB's joints.</dd>
+  <dt>Links</dt>
+  <dd>The bodies of the MuJoCo model (mjcf.json), one for each part of the GLB that physics used. <b>1 (no joints,
+    one rigid body)</b> means that the GLB had no joints.</dd>
+  <dt>Base</dt>
+  <dd>The link that the other links hang from. It is fixed to the world when the agent gave it a fixed joint to the
+    world. Otherwise it can move freely.</dd>
+  <dt>Joint of a part</dt>
+  <dd>How the part moves on its parent, from the joint that the agent set: it turns about an axis (revolute, with its
+    range in degrees), slides along one (prismatic, in cm) or is fixed. The range runs from the lower to the upper
+    limit, where 0 is the part's pose in the mesh. <b>none (welded to X)</b> means that the agent gave the part no
+    joint, so physics welds it as above.</dd>
 </dl>
 </section>
 
@@ -587,6 +751,8 @@ time_offset_s: 0.0</pre>
   edits reuse these predictions: each voxel of the final mesh takes the material of the nearest predicted voxel, so
   new geometry takes the materials near it. The align stage recomputes the mass and the inertia from the final
   geometry and scale. VoMP does not run again after the agent. VoMP does not predict friction.</p>
+<p>For an articulated object, VoMP also runs once, on the whole object. The align stage then gives each link of the
+  final GLB the materials of the nearest predicted voxels, on a grid of its own.</p>
 <p>The estimate stage runs after align. The job's model, which is the same model as the agent and uses the same API
   key, looks at up to 4 of the job's photos, with view 0 first and the others spread evenly over the rest of the
   views. It also gets the object's name and the size of the mesh. The model names the material of the object's outer
@@ -597,7 +763,8 @@ time_offset_s: 0.0</pre>
 <p>A job with the agent set to None has no API key. Its estimate, mjcf, usd and urdf stages are skipped, and their
   note says turned off: the friction needs the job's model and API key. Such a job has VoMP's mass and materials,
   but no MuJoCo, USD or URDF model.</p>
-<p>The physics models hold the object as one rigid body. The Results tab gives these rows:</p>
+<p>The physics models hold a rigid object as one rigid body, and an articulated object with joints as one body per
+  link: see <a href="#joints">Joints and links</a>. The Results tab gives these rows:</p>
 <dl>
   <dt>Mass</dt>
   <dd>The sum of density times voxel volume over the voxels of the final mesh, with 64 voxels along its longest side.
@@ -606,6 +773,13 @@ time_offset_s: 0.0</pre>
   <dt>Center of mass</dt>
   <dd>The mass-weighted mean of the voxel centers, as x, y and z in meters. The frame is that of the physics models:
     z up, x along the long side, and the origin at the center of the footprint at the bottom of the object.</dd>
+  <dt>Link masses</dt>
+  <dd>For an articulated object with joints: the mass of each link. A link too thin to hold a voxel, such as a thin
+    lid, gets its collision hulls filled at the object's median density and is marked <b>(from hulls)</b>. Mass and
+    Center of mass then cover every link.</dd>
+  <dt>Mass note</dt>
+  <dd>For an articulated object whose parts have no joints: the links that hold no voxel, with the reason. Mass and
+    Center of mass leave them out.</dd>
   <dt>Young's modulus (median)</dt>
   <dd>Stiffness, in pascals (Pa). 1 GPa is 1e9 Pa. In our tests VoMP v1.1 gave about 4 GPa to most objects, steel and
     glass included.</dd>
@@ -644,6 +818,8 @@ time_offset_s: 0.0</pre>
     <tr><td><code>posed.glb</code>, <code>aligned.glb</code></td><td>The meshes below.</td><td>Always.</td></tr>
     <tr><td><code>turntable.mp4</code></td><td>The 360 video below.</td><td>When you asked for one.</td></tr>
     <tr><td><code>refined.glb</code></td><td>The agent's GLB.</td><td>When the agent ran.</td></tr>
+    <tr><td><code>parts.glb</code>, <code>parts.json</code>, <code>proposal.json</code></td><td>The split parts, their
+      record and the part list below.</td><td>For an articulated object.</td></tr>
     <tr><td><code>summary.json</code>, <code>placement.json</code>, <code>selection.json</code></td><td>The records
       below.</td><td>Always.</td></tr>
     <tr><td><code>lidar.json</code></td><td>The LiDAR record below.</td><td>With LiDAR.</td></tr>
@@ -660,8 +836,15 @@ time_offset_s: 0.0</pre>
   <dt><code>posed.glb</code></dt>
   <dd>The posed mesh in view 0's camera frame, in meters, with the scale from LiDAR when LiDAR is on, else from Depth
     Anything 3's estimate.</dd>
+  <dt><code>parts.glb</code></dt>
+  <dd>An articulated object's mesh cut into one piece per part, in the same frame as posed.glb, before the agent. Its
+    parts have no joints yet.</dd>
+  <dt><code>parts.json</code>, <code>proposal.json</code></dt>
+  <dd>The record of the split (each part, the seams between parts that touch, with up to 4 fitted lines that may be
+    hinge axes, the parts that were not split off with the reason, and the requirements of each moving part) and the
+    part list that the job's model or you made.</dd>
   <dt><code>refined.glb</code></dt>
-  <dd>The agent's GLB, in the same frame as posed.glb.</dd>
+  <dd>The agent's GLB, in the same frame as posed.glb. For an articulated object it holds the joints.</dd>
   <dt><code>aligned.glb</code></dt>
   <dd>The GLB that physics used, turned upright, with the bottom at 0, the footprint centered on the origin and the
     long side on x (z up in MuJoCo, y up in glTF). Up is the object's own axis closest to the up of the table or floor
@@ -679,7 +862,9 @@ time_offset_s: 0.0</pre>
 <dl>
   <dt><code>model.urdf</code></dt>
   <dd>A URDF of the object, built from the MuJoCo model's meshes and mass: one link with the object's inertia, its
-    visual mesh and its collision hulls. It holds no friction. It needs urdf/meshes from results.zip.</dd>
+    visual mesh and its collision hulls. For an articulated object with joints it has one link per part, each with
+    the agent's joint to its parent, or a fixed one to the part that physics welds it to. It holds no friction. It
+    needs urdf/meshes from results.zip.</dd>
 </dl>
 
 <h3>Records</h3>
@@ -694,7 +879,8 @@ time_offset_s: 0.0</pre>
     Young's modulus, Poisson ratio and density, and the mass, center of mass and inertia of the rigid body. The
     estimate stage adds the friction and the model's answer: the surface material, the friction with its bounds and
     the model's reason, then the model, the number of tries, the time and the photos that the model saw. A job with
-    the agent set to None has no estimate in it.</dd>
+    the agent set to None has no estimate in it. For an articulated object it adds each link's numbers and the links
+    that hold no voxel.</dd>
   <dt><code>lidar.json</code></dt>
   <dd>The record of the lidar stage: the metric scale, each view's scale, point count and status, how the views were
     combined, the LiDAR source, and the link to the camera (for a rosbag the TF chain or the uploaded calibration; a
@@ -706,11 +892,13 @@ time_offset_s: 0.0</pre>
     (null without LiDAR). ok is false when the selection failed, and the warnings say why.</dd>
   <dt><code>mjcf.json</code></dt>
   <dd>The record of the MuJoCo model: its inputs, versions, counts, friction, start height and the mass and inertia
-    that MuJoCo compiled. The model itself comes only in results.zip.</dd>
+    that MuJoCo compiled. For an object with joints it also lists the links with their masses, the joints, the base
+    and the welded parts. The model itself comes only in results.zip.</dd>
   <dt><code>evidence.json</code></dt>
   <dd>The evidence of the agent's rounds (see <a href="#agent">The agent and API keys</a>): each GLB that a build or
     repair round handed off, with the agent's verdict, reason and limitations, the surface check and the findings of
-    its round; then the rounds, and which GLB the job delivered and why. It is left out,
+    its round; then the rounds, and which GLB the job delivered and why. For an articulated object it also holds the
+    requirements, and for each GLB the outcome of each requirement with what the check measured. It is left out,
     here and in results.zip, when your API key was found in it.</dd>
 </dl>
 </section>
@@ -722,8 +910,8 @@ time_offset_s: 0.0</pre>
   demo that is not ready yet, and it does not open.</p>
 <p>An open demo plays its 360 video, muted and looping; its controls pause it. When your system asks for reduced
   motion, the video does not start by itself. Open 3D view to turn the model with the mouse or a finger.</p>
-<p>The facts are those of the Results tab: see <a href="#results">Results</a> and
-  <a href="#physics">Mass, materials and friction</a>. The files are those of the Downloads tab, and each one downloads as
+<p>The facts are those of the Results tab: see <a href="#results">Results</a>, <a href="#joints">Joints and links</a>
+  and <a href="#physics">Mass, materials and friction</a>. The files are those of the Downloads tab, and each one downloads as
   <code>&lt;demo&gt;_&lt;name&gt;</code>: see <a href="#downloads">Downloads</a>. The 3D view shows aligned.glb, the
   mesh turned upright.</p>
 </section>
@@ -733,7 +921,8 @@ time_offset_s: 0.0</pre>
 <dl>
   <dt>Retry</dt>
   <dd>On a failed or cancelled job. It continues from the first stage that is not done, and its label names that
-    stage, such as Retry from sam3d. Read input again means that the input was not read yet. After a change of the calibration, or an update that
+    stage, such as Retry from sam3d. Read input again means that the input was not read yet. Back to part list means
+    that the job stopped while its part list waited: it goes back to the list. After a change of the calibration, or an update that
     changes how the app finds the scale, Retry starts from lidar. A Retry that runs the align stage again starts
     from vomp when the job has no VoMP output because VoMP failed. A
     done job whose 360 video failed shows Retry from

@@ -96,16 +96,16 @@ def extent(J):
     return [float(x) for x in ext]
 
 
-def ask(agent, key, text, image):
-    """The answer text of the job's model."""
+def ask(agent, key, text, image, effort=None):
+    """The answer text of the job's model, at effort (vlm.EFFORT without one)."""
     from harpor.agent import vlm
 
     if agent == "astra":
-        return vlm.ask_astra(key, text, image)
-    return vlm.ask_claude(key, text, image, model=MODELS[agent])
+        return vlm.ask_astra(key, text, image, effort=effort)
+    return vlm.ask_claude(key, text, image, model=MODELS[agent], effort=effort)
 
 
-def run(job_dir, key_file, agent):
+def run(job_dir, key_file, agent, effort=None):
     """Estimate the friction of the job's final mesh and add it to physics/summary.json (see the module docstring).
     The summary dict."""
     from harpor.agent import controller, vlm
@@ -136,7 +136,7 @@ def run(job_dir, key_file, agent):
     model = MODELS[agent]
     start = time.time()
     for attempt in (1, 2):
-        answer = scrub(vlm.unescape(ask(agent, key, text, image)), keys)
+        answer = scrub(vlm.unescape(ask(agent, key, text, image, effort)), keys)
         try:
             checked = scrub(estimate.parse(answer), keys)
             break
@@ -149,7 +149,9 @@ def run(job_dir, key_file, agent):
                      "Answer again with one JSON object that follows the schema exactly.")
     seconds = time.time() - start
     summary = {**summary, **finite({"friction": checked["friction"],
-                                    "estimate": {**checked, "agent": agent, "model": model, "attempts": attempt,
+                                    "estimate": {**checked, "agent": agent, "model": model,
+                                                 "effort": vlm.openai_effort(effort) if agent == "astra"
+                                                 else (effort or vlm.EFFORT), "attempts": attempt,
                                                  "seconds": seconds, "views": views}})}
     write_json(out, summary, indent=1)
     est = summary["estimate"]
@@ -164,8 +166,9 @@ def main(argv=None):
     ap.add_argument("--key-file", required=True,
                     help="env file with OPENAI_API_KEY=... (astra) or ANTHROPIC_API_KEY=... (opus, fable)")
     ap.add_argument("--agent", choices=AGENTS, required=True)
+    ap.add_argument("--effort", choices=steps.EFFORTS, help="the model's effort (default harpor.agent.vlm.EFFORT)")
     a = ap.parse_args(argv)
-    run(a.job, a.key_file, a.agent)
+    run(a.job, a.key_file, a.agent, a.effort)
 
 
 if __name__ == "__main__":

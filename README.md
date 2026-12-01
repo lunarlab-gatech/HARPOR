@@ -27,8 +27,12 @@ with VoMP's mass. The MJCF and USD files use the friction, and the URDF holds no
 has no API key, so it skips the friction estimate and the three models, and it keeps VoMP's mass and materials. An
 optional 360 video of the final mesh comes next, and the job ends with results.zip.
 
-HARPOR used to split objects into moving parts, add joints and simulate soft parts. Those features were removed so the
-work can focus on mass and friction. Commit 7f23a9a is the last commit that has them, for when they come back.
+An articulated object, such as a box with a lid or a cart with wheels, is an option per job (note 10). The job's model
+lists the parts, SAM 3 part masks split the mesh into them, and the agent gives each moving part a hinge, a slide or a
+fixed joint. The host checks the joints with a clearance sweep and MuJoCo, and a judge compares MuJoCo frames of the
+result with the photo. The MJCF, USD and URDF files then hold one link per part. VoMP runs once on the whole object,
+and each link takes the materials of the voxels nearest to it. Soft parts (a cushion that dents) were removed, and
+commit 7f23a9a is the last commit that has them.
 
 ## Contents
 
@@ -47,6 +51,7 @@ work can focus on mass and friction. Commit 7f23a9a is the last commit that has 
   - [7. Physical properties: VoMP v1.1 materials and the model's friction (harpor/physics/)](#7-physical-properties-vomp-v11-materials-and-the-models-friction-harporphysics)
   - [8. Web app (harpor/webapp/)](#8-web-app-harporwebapp)
   - [9. Metric scale from LiDAR (harpor/stage_a/lidar_scale.py, harpor/webapp/lidar.py)](#9-metric-scale-from-lidar-harporstage_alidar_scalepy-harporwebapplidarpy)
+  - [10. Articulated objects (harpor/parts/)](#10-articulated-objects-harporparts)
 - [To do](#to-do)
 - [License](#license)
 
@@ -1134,7 +1139,12 @@ terminal command as a process of its own.
    topics (Image and CompressedImage) with a preview, count, rate and size, and the user picks one;
    a bag with one image topic skips this. Rectified topics (the name has "rect", or the camera_info
    has zero distortion) come first. Raw lens-distorted topics get a warning, because MV-SAM3D and
-   DA3 expect pinhole images; there is no undistortion. Frame times come from the header stamps, or
+   DA3 expect pinhole images. A bag job whose calibration gives K, D and the distortion model can turn
+   on undistortion (`undistort`, `--undistort` in the terminal command). The `extract` stage then
+   remaps every pool frame to a pinhole image of the same size, with f the mean of fx and fy and the
+   principal point at the image center (`lidar_scale.pinhole_like`, `undistort_map`, `remap`), and
+   writes `frames/undistort.json`; the `lidar` stage projects with that pinhole K. A change of the
+   calibration makes the frames stale, so the job resumes from `extract`. Frame times come from the header stamps, or
    from the log time when the stamps are missing or out of order.
 2. The app measures the sharpness of every frame (variance of the Laplacian, relative to the
    frames within 0.5 s) and keeps up to 32 candidate frames: the sharpest frame in each time bin.
@@ -1186,7 +1196,8 @@ terminal command as a process of its own.
    top-down ring of the cameras. The user can lock or exclude frames, choose another SAM 3
    instance or "not in frame", and set view 0. Then Build.
 6. MV-SAM3D, then `vomp` on the canonical mesh (note 7), then `place`.
-7. The agent runs if it is on and the mean mask IoU is at least 0.5. It refines `posed.glb` in rounds
+7. The agent runs if it is on and the mean mask IoU is at least 0.5, or if job.json has `ignore_low_iou` true (the
+   agent then starts from the poor mesh and can repair it). It refines `posed.glb` in rounds
    with the host's check: a build round of 900 s, and repair rounds while the check fails (note 5).
    When the agent is off or skipped, or gives no usable GLB, physics uses `posed.glb`. Physics also
    uses `posed.glb` when the agent's GLB does not keep the size of the GLB it started from
@@ -2121,6 +2132,153 @@ and in `physics/aligned.json`.
   points. The stage then fails with the coverage reason.
 - A camera frame with optical axes that neither its name nor its TF links show still needs the
   calibration. An example is a camera that looks backward.
+
+### 10. Articulated objects (`harpor/parts/`)
+
+An articulated job (job.json `articulated`, `--articulated`) has two more stages, `propose` and `parts`, between
+`place` and `agent`, and its agent session runs in the articulation mode. With articulation off, every stage and
+output stays as it is for a rigid object.
+
+Decisions (2026-11-25, owner): articulation comes back from commit 7f23a9a without soft parts; VoMP runs once on the
+whole object, and each link takes the nearest voxels' materials; the judge of PhysAg3D (arXiv 2610.39924v1) comes
+back; the build round of an articulation has 1,500 s.
+
+**Stages.**
+- `propose` writes `run/proposal.json`: the base and up to 11 moving parts, each with its parent, joint (revolute,
+  prismatic, fixed or unknown), count and axis hint, and one requirement per moving part (what it does and its full
+  travel). The job's model gives the list from view 0 (`parts mode` `vlm`), or gives it and the job stops for the
+  user's check (`vlm_edit`, `--edit-parts`), or the user types it (`user`, `--parts F`; also every job without an
+  agent). `harpor.parts.propose.validate` checks every list.
+- `parts` runs SAM 3 part masks for every part in every selected view (`harpor.stage_a.part_masks`), votes each face
+  of `run/posed.glb` into a part (`harpor.parts.vote`), splits the mesh in Blender in the SIF with the cuts capped
+  (`harpor/agent/blender/split_parts.py`) and writes `run/parts.glb` (one root node per found part) and
+  `run/parts.json` (the parts, their boxes, the seams with straight lines fitted to them, and the requirements). A
+  part that no view finds gets a `reserve`: the name of a link that the agent can cut out with `add_part`.
+  `split: false` (`--no-split`) puts every face in the base, and the agent cuts every part.
+- The joint spec is `extras.harpor_joint` on the child's glTF node: `{version, frame, parent, type, origin, axis,
+  lower, upper}`, with the mesh as it is at q = 0 (`harpor/parts/joints.py`). Every step up to the agent works in W.
+  `harpor.physics.align` moves the joints to S.
+
+**The agent's session.** The agent gets the split parts as `original/original.glb` and `input/parts.json`, and it has
+five more helpers: `set_joint`, `add_part` (cut a missing part out of another), `move_faces` (give faces to the part
+they belong to), `review_articulation` (renders of every joint from lower to upper, with a penetration check) and
+`simulate` (the host's check on the current scene, off the clock). Its verdicts are `articulated`, `unchanged` and
+`needs_review`.
+
+**The host's check and the rounds** (`harpor.agent.validate`, `harpor.agent.controller`; paper A.3 to A.6). After each
+build or repair the host checks the hand-off: the joints form a tree in W; each hinge and slide is swept for clearance
+over its own limits (on the check's own copy of each part, in which each hole up to 20% of the part's size has a lid,
+since MV-SAM3D meshes can have small holes and the inside test needs closed parts; a part may overlap a part that it
+is joined to as much as it does at rest, up to 5% of its surface, as a wheel overlaps the fork that the reconstruction
+fused it with, and only motion that pushes it deeper counts, since MuJoCo ignores contact between joined bodies too), cut by 2/3 at most twice when it collides, and the retained span keeps at least 0.2 of the widest
+range that the joint has had and 10 degrees for a hinge; MuJoCo (`HARPOR_MUJOCO`, envs/mujoco) runs each hinge and
+slide over the range that passed; and every requirement is assessed (link, joint type, parent, span, trajectory). A
+span target is graded: a span between 0.2 of the target and the target passes as reduced. The judge
+(`harpor.agent.physics_review`) renders MuJoCo frames (settling under gravity, then each joint) with VoMP's materials on
+each link, and the job's model, at the job's effort, compares them with the photo. It can fail a round, but it cannot
+pass a round that a numerical check failed. A judge that gives no verdict leaves the round inconclusive, but the
+numerical findings of its MuJoCo run still fail the round with their repairs. Its MuJoCo
+run gets 600 s, and 60 s more for each hinge or slide past the fourth, and the judge and the host check keep each
+part's CoACD decomposition in the session's control/hulls, so a part that did not change is not decomposed again.
+Claude's thinking and answer share 64,000 tokens, streamed (at xhigh, with the old 16,000, the judge of a chair with 12
+joints gave no usable answer twice). GPT-6.2-Astra's reasoning and answer share 64,000 tokens too, in one request that
+is not streamed and waits up to 20 minutes (`vlm.ASTRA_TIMEOUT_S`). The judge's answers stay in
+control/physics_checks/, and an inconclusive round says why. A second request says why the first answer could not be
+used. A local finding
+gives a repair round (450 s, at most two), and a structural one gives one planning round (300 s), whose agent only
+writes `plan.md`. The host keeps every hand-off and delivers the best one: a passing round first, then the most
+required requirements that pass, then the LiDAR terms, the source and the version. Only a candidate whose round passed
+is delivered as `articulated`.
+
+**Export.** The align stage writes one GLB per link (`physics/links/`) and transfers VoMP's whole-object prediction to
+each of them (`harpor.physics.material_transfer`). The MJCF has a body tree with the joints, welds for links without a
+joint, excluded contact pairs and one actuator per moving joint; the USD has the articulation; and the URDF has one link
+per part and its joints, without friction. A job without an agent has no friction estimate, so it skips the MJCF, USD
+and URDF, as a rigid job does.
+
+**Wheels** (2026-11-26, owner, after the dumpster rerun: its cart did not roll in MuJoCo; a push of 150 N on 262 kg
+moved it 6 mm). A hinge whose range is a full turn (a wheel or a caster's swivel, `harpor.parts.joints.full_turn`)
+turns freely in all three exports: in the MJCF it has no limit, damping I / 100 s and a motor actuator that applies no
+torque at ctrl 0 (the position actuator held every joint at 0, a brake for a wheel); the URDF joint is `continuous`;
+the USD joint has no limits. The joint check (`harpor.physics.sim_check`) keeps position actuators to drive every
+hinge. A full-turn link whose axle is within 30 degrees of the horizontal and whose axle height is 0.7 to 1.15 of its
+own radius is a wheel: it collides as one cylinder on its axle, as high as the axle (MV-SAM3D wheels are lumpy ovals),
+and its visual stays. The cylinder is in the wheel's mid-plane and a tenth of its radius wide. Cylinders as wide as the
+links (115 to 121 mm on the dumpster) touch the floor at both edges, and that pair of contacts holds a caster that must
+swing round: the dumpster's casters stand about 25 degrees off in the photos, so that the push turned it 9 degrees at
+friction 0.42 and moved it only 52% of a free roll at friction 1.0. With 10 mm cylinders it rolled 98% at each friction
+from 0.2 to 1.0 and turned under 3 degrees. The judge pushes an object on wheels along the floor with a tenth of its
+weight for 2 s (`harpor.physics.supervise.roll`; a row of the sheet). The push goes the way that puts the fixed wheels
+behind the centre of mass, as a cart is pushed, and first each caster turns about its swivel so that its wheel trails
+the push, as on a cart in motion; the push direction no longer comes from the sign of an axle. A wheel's turning is
+summed over the steps, so that a caster that swings round is not a skid. A part other than a wheel on the floor, a
+wheel that skids, a caster that turns sideways, two fixed axles more than 5 degrees apart, a path that veers, and a
+push that moves the object under a quarter of a free roll each fail the round with a repair. The prompts say where the
+joints of wheels and casters go: the wheel's at its centre, a swivel through the fork's mount with the axle trailing
+behind it, the fixed axles parallel. The dumpster rerun's model, rebuilt so, rolled 1.64 m of a free 1.96 m and turned
+12 degrees, because its fixed axles are 12 degrees apart. The second rerun (Fable, xhigh, $8.96) ended articulated: the
+agent made the fixed axles parallel and gave both casters a 7 cm trail, and the judge passed its last round (1.63 m, a
+5 degree turn). Rebuilt with the narrow cylinders and pushed with the casters trailing, it rolls 1.93 m (98%) and turns
+2.3 to 2.5 degrees at each friction from 0.2 to 1.0.
+
+**Raised wheels and the push** (2026-11-29, owner, after the Astra reruns of the chair, the hand cart and the utility
+cart). The aligned chair stood 4.6 degrees tilted and the hand cart about 10 degrees (their caster swivel axes show
+it), so that the wheels on the high side were 4 to 60 mm above the object's lowest point. They failed the height rule
+and kept their hulls, and the push test called them dragging parts: the chair moved 29 to 53% of a free roll and the
+hand cart 58 to 79%, and both agents spent their repair rounds on it (about $23 and $15). A raised wheel, whose axle is
+more than 1.15 of its own radius above the lowest point, is now a wheel when it is round: seen along the axle, each
+side of its outline is within 10% of its diameter, and the axle is within 10% of its radius from the outline's middle
+(`mjcf.WHEEL_ROUND`). Its cylinder takes its own radius, and the settling puts the object on its wheels (mjcf.json
+`wheel.raised`). A wheel that passes the height rule keeps a cylinder as high as its axle, so that the dumpster and the
+utility cart do not change. Every wheel at its own radius was tried and left out: Astra made the utility cart's two
+fixed wheels 102.8 and 95.8 mm, and with them the cart veered at friction 0.6 and 1.0. The push now goes through the
+centre of mass of the whole object, not of the base alone (the chair's base is 91 mm off it), and every other free
+hinge, one that is neither a wheel nor a caster's swivel, such as the chair's seat, is held during the test by a
+damping of I / 1 ms (`supervise.HOLD_TAU`; rolling `held`). With the old push, the chair turned about 120 degrees,
+because nothing on five casters stops a turn. Rebuilt so, the chair rolls 95 to 98% of a free roll on all five wheels
+and turns 7 to 8 degrees with its casters trailing (9 to 18 degrees with them as exported), and the hand cart rolls 85
+to 88% and turns 4 to 5 degrees, both with no findings. The utility cart rolls as before, and the dumpster rolls 98% as
+before and turns under 1 degree (2.3 to 2.5 degrees with the old push).
+
+**Free wheels** (2026-11-30, owner: the wheels must roll practically freely). A free hinge's damping is now I / 100 s
+(`mjcf.FREE_TAU`; it was I / 1 s, which braked the wheels during the 2 s push). Pushed so, the dumpster rolls 99% of a
+free roll, the utility cart 97%, the hand cart 89% and the chair 98% (3.4 degree turn); the rest is the energy that the
+wheels take to spin up (the limit is 99, 98, 91 and 99%: the hand cart's two main wheels weigh 1.6 kg each on 16.6 kg).
+The push test is stable with no damping at all.
+
+**No push test** (2026-12-01, owner: the push does not matter for now). The judge no longer pushes an object on wheels:
+`supervise.roll` and its findings (rolling_stuck, part_drags, wheel_skids, caster_sideways, axles_skewed, veers) are
+gone, and the sheet has no rolling row. The judge sees settling and each joint's motion only. The wheel exports stay as
+the notes above say: full-turn hinges, cylinders on the axles, raised wheels and damping I / 100 s. The push results in
+the notes above came from the removed test. The pallet jack Astra run of 2026-11-30 failed on it (11% of a free
+roll); the flatbed cart run failed on its settling drift, which the judge still sees.
+
+**Wheel parts** (2026-12-01, owner: the agent must know which faces turn with a wheel). On the Astra dumpster of
+2026-11-30 the split found only the frame and one fixed wheel, and the agent cut the other parts with selections of
+its own. One fixed wheel held its bracket's side plates (142 mm wide, on a radius of 89 mm), so they turned with
+the wheel, and three rims were 67 to 79% round. The articulation prompt now has a section "Wheels and casters": a
+wheel's part is the tire, the rim and the hub; a fixed wheel's bracket and axle bolt stay in the frame, and a
+caster's fork and axle bolt are the fork's part. The agent picks a wheel's faces by the rule of the wheel test below
+(the round shape), moves them with move_faces or add_part, and names a gap that no part holds in a limitation. It
+turns full-turn joints in quarter turns with review_articulation --states 5.
+
+**Wheel test** (2026-12-01, owner). The host check (`harpor.agent.validate`, also in simulate) measures every wheel
+with `harpor.agent.wheels`. A wheel is what the exports call one (`mjcf.wheel_shape`, seen with the session's up
+hint), so a caster's fork, a chair's seat and a crank are left out. The wheel is a round shape: at each distance
+along its axle and from it, its surface goes all the way around, and a bracket's plate does not. The test spreads
+20,000 points evenly over the wheel's surface (so the large faces that close a cut count by their area), fits the
+wheel's own axle from its tread (a tilted wheel's tread goes up and down once around the axle) and its centre from
+its outline, and takes the median of 36 sectors' largest distance as r. A point from 0.4 r to 1.05 r is on the round
+shape when the wheel has points within 0.04 r along the axle and 0.1 r away from it in at least 22 of the 36
+sectors; nearer the axle is the hub. Findings: wheel_extra_surface (over 8% of the wheel off the round shape),
+wheel_surface_elsewhere (another part holds over 2% of the wheel's area on the round shape, where the wheel's
+outline is short), wheel_axis_tilted (the joint over 5 degrees from the wheel's axle), wheel_off_centre (over 5% of
+r from its centre), each failing the wheel's requirement with a repair; and wheel_gap (a short sector that no part
+fills), report only. On the GTMI exports, every wheel of the chair, the hand cart, the utility cart, the flatbed cart
+and the pallet jack passes (at most 5.8% off the round shape, 3 degrees of tilt); the Fable dumpster fails on all four
+wheels (23 to 34% off, tilts of 8 to 17 degrees) and the Astra dumpster on two (29% and 11%), with gaps on three.
+Two earlier forms failed good wheels: a tread width from faces at right angles to the axle cut off a tire's rounded
+shoulders, and coarse cells split a wheel's flat side at a cell's edge.
 
 ## To do
 

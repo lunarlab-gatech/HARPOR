@@ -25,6 +25,7 @@ from harpor.webapp import jobs, server, steps  # noqa: E402
 TOKEN = "tok-" + secrets.token_hex(16)
 KEY = "sk-test-" + secrets.token_hex(16)
 ROOT = Path(__file__).resolve().parents[1]
+RIGID_SKIPS = ("run/parts.glb", "run/parts.json")  # the outputs that only an articulated job has
 
 
 @pytest.fixture
@@ -269,7 +270,7 @@ def test_upload_review_overrides_and_results(client, tmp_path):
     assert job["status"] == "done", job["error"]
     # A job without LiDAR or the 360 video has every output but the LiDAR record, the 360 video and the evidence of a
     # session in rounds.
-    assert set(job["files"]) == set(server.OUTPUTS) - {"pool/lidar.json", "turntable/turntable.mp4",
+    assert set(job["files"]) == set(server.OUTPUTS) - {"pool/lidar.json", "turntable/turntable.mp4", *RIGID_SKIPS,
                                                       "agent/evidence.json"}
     assert job["turntable"] is False and job["stages"]["turntable"]["note"] == "turned off"
     # The Downloads tab's sizes: the bytes that the file route sends for each file (refined.glb is the agent's GLB).
@@ -277,8 +278,12 @@ def test_upload_review_overrides_and_results(client, tmp_path):
     assert all(job["sizes"][f] == len(c.get(f"/api/jobs/{job_id}/file/{f}").content) > 0 for f in job["files"]), job["sizes"]
     assert job["sizes"]["refined.glb"] == (J / "agent/s/work/exports/001.glb").stat().st_size
     assert job["agent_result"]["verdict"] == "complete"
-    assert not {"articulated", "parts_mode", "parts_review"} & set(job)
-    assert not {"propose", "parts", "vomp_parts", "softvideo"} & set(job["stages"])
+    # A rigid object: no part list to wait for, and the part stages are turned off. No soft parts, no VoMP per part.
+    assert (job["articulated"], job["parts_mode"], job["parts_review"], job["effort"]) == (False, "vlm", False, None)
+    assert job["parts"] == jobs.PARTS
+    assert all((job["stages"][s]["status"], job["stages"][s]["note"]) == ("skipped", "turned off: rigid object")
+               for s in ("propose", "parts"))
+    assert not {"vomp_parts", "softvideo"} & set(job["stages"])
     names = set(zipfile.ZipFile(io.BytesIO(c.get(f"/api/jobs/{job_id}/file/results.zip").content)).namelist())
     assert {"posed.glb", "refined.glb", "aligned.glb", "summary.json", "selection.json", "mjcf/mjcf.json",
             "urdf/model.urdf"} <= names and not {"parts.glb", "parts.json", "softvideo.mp4"} & names
@@ -1141,7 +1146,8 @@ def test_a_job_without_an_agent_and_the_360_video(client, tmp_path):
     for s in ("estimate", "mjcf", "usd", "urdf"):
         assert (job["stages"][s]["status"], job["stages"][s].get("note")) == ("skipped", steps.NO_KEY_SKIP), s
     physics = {"physics/mjcf/mjcf.json", "physics/urdf/model.urdf"}
-    assert set(job["files"]) == set(server.OUTPUTS) - {"refined.glb", "pool/lidar.json", "agent/evidence.json"} - physics
+    assert set(job["files"]) == set(server.OUTPUTS) - {"refined.glb", "pool/lidar.json", "agent/evidence.json",
+                                                        *RIGID_SKIPS} - physics
     assert (job["turntable"], job["stages"]["turntable"]["status"], job["warnings"]) == (True, "done", [])
     mp4 = (J / "turntable" / "turntable.mp4").read_bytes()
     r = c.get(f"/api/jobs/{job_id}/file/turntable/turntable.mp4")
@@ -1203,6 +1209,271 @@ def test_a_retry_of_the_360_video_without_vomps_output_needs_no_key(client, tmp_
         assert not (J / "run" / "vomp").exists() and {p: (J / "physics" / p).read_bytes() for p in kept} == physics
         with zipfile.ZipFile(J / "results.zip") as z:
             assert {"turntable.mp4", "summary.json", "mjcf/mjcf.json"} <= set(z.namelist()), agent
+
+
+# ---- an articulated object (README.md note 10): the start's part settings and effort, the part list's routes ----
+
+ARTICULATED = {**BUILD, "articulated": True}
+TYPED = [{"name": "box body"}, {"name": "lid", "parent": "box body", "joint": "revolute"},
+         {"name": "drawer", "parent": "box body", "joint": "prismatic", "count": 2}]
+# run/proposal.json of the job's VLM in the mode "VLM, then I check", as harpor.parts.propose writes it.
+PROPOSAL = {"source": "vlm", "agent": "opus", "model": "claude-opus-5-5", "effort": "high", "noun": "Wooden box",
+            "base": "body", "parts": [{"name": "body", "parent": None, "joint": "fixed", "count": 1, "axis_hint": None},
+                                      {"name": "lid", "parent": "body", "joint": "revolute", "count": 1,
+                                       "axis_hint": "the back top edge"}],
+            "requirements": [{"part": "lid", "joint": "revolute", "text": "opens upward", "range": 100.0, "source": "vlm"}],
+            "warnings": [], "seconds": 0.1, "attempts": 1, "mode": "vlm_edit"}
+
+
+def vlm_proposes(monkeypatch, proposal=PROPOSAL):
+    """The propose stage writes proposal as the job's VLM would (tests/fake_steps.py has no stand-in for it), the
+    parts stage fails at once, and every other stage runs its stand-in from tests/fake_steps.py."""
+    import fake_steps as F
+
+    write = "import pathlib, sys; pathlib.Path(sys.argv[1], 'run', 'proposal.json').write_text(sys.argv[2])"
+
+    def command(name, job, cfg, key_file=None):
+        J = str(cfg.runs / job["id"])
+        if name == "propose":
+            return [sys.executable, "-c", write, J, json.dumps(proposal)], J, {}
+        if name == "parts":
+            return ["bash", "-c", "echo 'no parts stage in this test' >&2; exit 3"], J, {}
+        return F.command(name, job, cfg, key_file)
+
+    monkeypatch.setattr(steps, "command", command)
+
+
+def test_start_takes_the_articulated_settings(client, tmp_path):
+    """The start request's part settings (articulated, parts_mode, parts, split) and effort. A wrong one gives 400 with
+    the reason before the key is checked, and nothing starts: an unknown parts mode, an empty typed list (the only mode
+    of a job without an agent), a list that breaks harpor.parts.propose's rules (the reason quotes the list, cut to
+    server.PART_REASON), split false on a rigid job or without an agent, and an effort that is not a level, or not
+    xhigh for astra. A good start stores the settings as the build runs with them (jobs.parts_settings): the VLM modes
+    keep no typed list, agent none means mode user, and a rigid object keeps no list. GET /api/jobs/{id} gives them."""
+    from harpor.parts import propose
+
+    c, cfg = client
+    login(c)
+    job_id = uploaded(c, tmp_path)
+    J = cfg.runs / job_id
+    start = {**ARTICULATED, "auto_continue": False, "agent": "opus", "api_key": "not a key"}
+    no_list = "type the parts of the object: without an agent there is no VLM to list them"
+    levels = "effort is one of " + ", ".join(steps.EFFORTS)
+    for wrong, why in [({"parts_mode": "auto"}, "the parts mode is one of vlm, vlm_edit, user"),
+                       ({"parts_mode": ["user"]}, "the parts mode is one of vlm, vlm_edit, user"),
+                       ({"parts_mode": "user"}, "type the parts of the object"),
+                       ({"parts_mode": "user", "parts": []}, "type the parts of the object"),
+                       ({"agent": "none"}, no_list), ({"agent": "none", "parts_mode": "vlm_edit", "parts": []}, no_list),
+                       ({"articulated": "yes"}, "articulated is true or false"),
+                       ({"articulated": 1}, "articulated is true or false"),
+                       ({"parts_mode": "user", "parts": "box body"}, "parts is a list of parts"),
+                       ({"parts_mode": "user", "parts": [TYPED[0], {**TYPED[1], "parent": "box"}]},
+                        "part 'lid': its parent 'box' is not in the list"),
+                       ({"parts_mode": "user", "parts": [TYPED[0], {**TYPED[1], "joint": "soft"}]},  # no soft parts
+                        "part 'lid': joint is one of revolute, prismatic, fixed, unknown, not 'soft'"),
+                       ({"parts_mode": "user", "parts": [{"name": "body"}, {"name": "lid"}]},
+                        "exactly one part, the base, has no parent; here 2 have none: ['body', 'lid']"),
+                       ({"parts_mode": "user", "parts": [{"name": "wooden box"}]},
+                        "part 'wooden box' has the name of the whole object; call its main body 'Wooden box body'"),
+                       ({"parts_mode": "user", "parts": [{"name": "a" * 5000}]},
+                        f"part name '{'a' * 37}...' is longer than {propose.MAX_NAME} characters"),
+                       ({"parts_mode": "user", "parts": [{"name": "body"}] * 10000}, "a part list has 1 to 12 parts"),
+                       ({"articulated": False, "split": False}, "only an articulated job has a split to skip"),
+                       ({"agent": "none", "parts_mode": "user", "parts": TYPED, "split": False},
+                        "skipping the split needs an agent: it is the agent that cuts the parts"),
+                       ({"split": "no"}, "split is true or false"),
+                       ({"agent": "astra", "effort": "high"},
+                        "astra's Codex session runs at xhigh; leave effort out or give xhigh"),
+                       ({"effort": "extreme"}, levels), ({"effort": 5}, levels), ({"effort": ["max"]}, levels)]:
+        r = c.post(f"/api/jobs/{job_id}/start", json={**start, **wrong})
+        assert (r.status_code, r.json()["detail"]) == (400, why), wrong
+    # The settings pass, so the key is checked next.
+    r = c.post(f"/api/jobs/{job_id}/start", json=start)
+    assert (r.status_code, r.json()["detail"]) == (400, "an API key is one word of letters, digits, - and _")
+    job = jobs.load(J)
+    assert (job["status"], job["articulated"], job["parts"], job["effort"]) == ("ready", False, jobs.PARTS, None)
+
+    normal = [{"name": "box body", "parent": None, "joint": "fixed", "count": 1, "axis_hint": None},
+              {"name": "lid", "parent": "box body", "joint": "revolute", "count": 1, "axis_hint": None},
+              {"name": "drawer", "parent": "box body", "joint": "prismatic", "count": 2, "axis_hint": None}]
+    opus = "sk-ant-test-" + secrets.token_hex(16)
+    for extra, (art, mode, typed, more, effort) in [
+            ({}, (True, "vlm", [], {}, None)),
+            ({"parts_mode": "vlm_edit", "parts": TYPED, "effort": "max"}, (True, "vlm_edit", [], {}, "max")),
+            ({"parts_mode": "user", "parts": TYPED, "split": False, "effort": "low"},
+             (True, "user", normal, {"split": False}, "low")),
+            ({"agent": "none", "parts_mode": "vlm", "parts": TYPED, "split": True}, (True, "user", normal, {}, None)),
+            ({"agent": "astra", "api_key": KEY, "effort": "xhigh"}, (True, "vlm", [], {}, "xhigh")),
+            ({"articulated": False, "parts_mode": "user", "parts": TYPED}, (False, "user", [], {}, None))]:
+        r = c.post(f"/api/jobs/{job_id}/start", json={**start, "api_key": opus, **extra})
+        assert r.status_code == 200, (extra, r.text)
+        job = c.get(f"/api/jobs/{job_id}").json()
+        assert (job["articulated"], job["parts_mode"], job["parts_review"], job["effort"]) == (art, mode, False, effort), extra
+        assert job["parts"] == {"mode": mode, "list": typed, "confirmed": False, **more}, extra
+        assert c.get(f"/api/jobs/{job_id}/parts").json()["parts"] == job["parts"]
+        wait(c, job_id, "running", "review")  # a queued job could still be taken by the worker
+        assert c.post(f"/api/jobs/{job_id}/cancel").status_code == 200
+        wait(c, job_id, "cancelled", timeout=20)
+    assert not list((tmp_path / "keys").iterdir())
+    assert not any(k.encode() in p.read_bytes() for p in all_files(tmp_path) for k in (KEY, opus))
+
+
+def test_part_list_routes(client, tmp_path, monkeypatch):
+    """GET and POST /api/jobs/{id}/parts. With "VLM, then I check", the job waits in review after propose, whatever
+    auto_continue says, and GET /parts gives the VLM's proposal, view 0's check image and the part masks' check
+    images. POST /parts takes an edited list while the job waits; a bad list gets 400 with the reason and changes
+    nothing, and a job that does not wait gets 409. A continue from a later stage is refused while the list waits, a
+    Retry of a job cancelled at its list stops there again, and Build (continue without from) takes the VLM's list as
+    it is. A confirmed list is in run/proposal.json and job.json, and the run goes on from the parts stage."""
+    from harpor.parts import propose
+
+    vlm_proposes(monkeypatch)
+    c, cfg = client
+    login(c)
+    job_id = uploaded(c, tmp_path)
+    J, runner = cfg.runs / job_id, c.app.app.state.runner
+    assert c.get(f"/api/jobs/{job_id}/parts").json() == {
+        "articulated": False, "noun": None, "parts": jobs.PARTS, "waiting": False, "proposal": None, "photo": None,
+        "checks": []}
+    r = c.post(f"/api/jobs/{job_id}/parts", json={"parts": TYPED})
+    assert (r.status_code, r.json()["detail"]) == (409, "the job does not wait for its part list")
+
+    opus = "sk-ant-test-" + secrets.token_hex(16)
+    r = c.post(f"/api/jobs/{job_id}/start", json={**ARTICULATED, "agent": "opus", "api_key": opus, "parts_mode": "vlm_edit"})
+    assert r.status_code == 200, r.text
+    job = wait(c, job_id, "review", "failed")
+    assert job["status"] == "review", job["error"]
+    assert (job["parts_review"], job["parts_mode"], job["stages"]["propose"]["status"], job["stages"]["parts"]["status"]) \
+        == (True, "vlm_edit", "done", "pending")
+    assert server.state(J, jobs.load(J))["parts_review"] is True  # the event stream's state
+    got = c.get(f"/api/jobs/{job_id}/parts").json()
+    assert (got["articulated"], got["noun"], got["waiting"], got["checks"]) == (True, "Wooden box", True, [])
+    assert got["parts"] == {"mode": "vlm_edit", "list": [], "confirmed": False} and got["proposal"] == PROPOSAL
+    anchor = json.loads((J / "selection.json").read_text())["anchor"]
+    assert got["photo"] == f"scene/sam3_wooden_box/check/{anchor}.jpg"
+    assert c.get(f"/api/jobs/{job_id}/file/{got['photo']}").headers["content-type"] == "image/jpeg"
+    # The part masks' check images, in view order, and none that leads out of the job folder.
+    check = J / "run" / "parts" / "sam3" / "check"
+    check.mkdir(parents=True)
+    for v in ("10", "2", "0"):
+        (check / f"{v}.jpg").write_bytes(b"\xff\xd8\xff")
+    (tmp_path / "outside.jpg").write_bytes(b"secret")
+    (check / "99.jpg").symlink_to(tmp_path / "outside.jpg")
+    assert c.get(f"/api/jobs/{job_id}/parts").json()["checks"] == [f"run/parts/sam3/check/{v}.jpg" for v in ("0", "2", "10")]
+    assert c.get(f"/api/jobs/{job_id}/file/run/parts/sam3/check/2.jpg").headers["content-type"] == "image/jpeg"
+    assert c.get(f"/api/jobs/{job_id}/file/run/parts/sam3/check/99.jpg").status_code == 404
+    assert c.get(f"/api/jobs/{job_id}/file/run/proposal.json").json() == PROPOSAL
+
+    r = c.post(f"/api/jobs/{job_id}/continue", json={"from": "agent", "api_key": opus})
+    assert (r.status_code, r.json()["detail"]) == (409, "the job waits for its part list; confirm or edit it first")
+    for wrong, why in [([{"name": "body"}, {"name": "lid", "parent": "box"}], "part 'lid': its parent 'box' is not in the list"),
+                       ([], "a part list has 1 to 12 parts"), ({"name": "body"}, "parts is a list of parts"),
+                       ("body", "parts is a list of parts"), (None, "parts is a list of parts"),
+                       ([{"name": "body"}, {"name": "pad", "parent": "body", "joint": "soft"}],
+                        "part 'pad': joint is one of revolute, prismatic, fixed, unknown, not 'soft'"),
+                       ([{"name": "a" * 5000}], f"part name '{'a' * 37}...' is longer than {propose.MAX_NAME} characters"),
+                       ([{"name": "body"}, {"name": "lid", "parent": "body", "count": True}],
+                        f"part 'lid': count is a whole number from 1 to {propose.MAX_COUNT}")]:
+        r = c.post(f"/api/jobs/{job_id}/parts", json={"parts": wrong})
+        assert (r.status_code, r.json()["detail"]) == (400, why), wrong
+    assert c.post(f"/api/jobs/{job_id}/parts", json={}).json()["detail"] == "parts is a list of parts"
+    assert server.part_reason(ValueError("x" * 500)) == "x" * (server.PART_REASON - 3) + "..."
+    assert jobs.load(J)["status"] == "review" and json.loads((J / "run" / "proposal.json").read_text()) == PROPOSAL
+
+    # Cancelled at its list, the job does not wait for it. Retry, from propose (the page's Back to part list) or from
+    # parts, stops at the list again, without asking the VLM again.
+    assert c.post(f"/api/jobs/{job_id}/cancel").status_code == 200
+    assert wait(c, job_id, "cancelled", timeout=20)["parts_review"] is False
+    r = c.post(f"/api/jobs/{job_id}/parts", json={"parts": TYPED, "api_key": opus})
+    assert (r.status_code, r.json()["detail"]) == (409, "the job does not wait for its part list")
+    for first in ("propose", "parts"):
+        r = c.post(f"/api/jobs/{job_id}/continue", json={"from": first, "api_key": opus})
+        assert r.json() == {"status": "queued", "from": "propose"}, first
+        job = wait(c, job_id, "review", "failed")
+        assert (job["parts_review"], job["stages"]["parts"]["status"]) == (True, "pending"), first
+        assert json.loads((J / "run" / "proposal.json").read_text()) == PROPOSAL
+        if first == "propose":
+            assert c.post(f"/api/jobs/{job_id}/cancel").status_code == 200
+            wait(c, job_id, "cancelled", timeout=20)
+
+    # Build: the VLM's list as it is.
+    assert c.post(f"/api/jobs/{job_id}/continue", json={}).json() == {"status": "queued", "from": "parts"}
+    proposal = json.loads((J / "run" / "proposal.json").read_text())
+    assert (proposal["confirmed"], proposal["edited"], proposal["parts"]) == (True, False, PROPOSAL["parts"])
+    assert proposal["requirements"] == PROPOSAL["requirements"]
+    assert jobs.load(J)["parts"] == {"mode": "vlm_edit", "list": PROPOSAL["parts"], "confirmed": True}
+    job = wait(c, job_id, "failed", "done")
+    assert (job["stages"]["parts"]["status"], job["parts_review"]) == ("failed", False)  # this test's parts stage
+    r = c.post(f"/api/jobs/{job_id}/parts", json={"parts": TYPED})
+    assert (r.status_code, r.json()["detail"]) == (409, "the job does not wait for its part list")
+
+    # From select again: the VLM lists the parts anew, unconfirmed. Without a key held for the job, POST /parts asks
+    # for it; with it, the edited list goes on from the parts stage, a kept part keeps its requirement, and a renamed
+    # one gets the default.
+    r = c.post(f"/api/jobs/{job_id}/continue", json={"from": "select", "api_key": opus})
+    assert r.json() == {"status": "queued", "from": "select"}
+    job = wait(c, job_id, "review", "failed")
+    assert (job["parts_review"], job["parts"]["confirmed"]) == (True, False), job["error"]
+    assert runner._keys.pop(job_id, None)  # as after a restart of the server
+    edited = [{"name": "body"}, {"name": "top lid", "parent": "body", "joint": "revolute", "axis_hint": "the back top edge"},
+              {"name": "drawer", "parent": "body", "joint": "prismatic"}]
+    r = c.post(f"/api/jobs/{job_id}/parts", json={"parts": edited})
+    assert r.status_code == 400 and "holds no Anthropic API key" in r.json()["detail"]
+    r = c.post(f"/api/jobs/{job_id}/parts", json={"parts": edited, "api_key": opus})
+    assert r.json() == {"status": "queued", "from": "parts"}
+    proposal = json.loads((J / "run" / "proposal.json").read_text())
+    assert [p["name"] for p in proposal["parts"]] == ["body", "top lid", "drawer"]
+    assert (proposal["confirmed"], proposal["edited"], proposal["parts"][1]["axis_hint"]) == (True, True, "the back top edge")
+    assert [(q["part"], q["source"]) for q in proposal["requirements"]] == [("top lid", "default"), ("drawer", "default")]
+    assert jobs.load(J)["parts"]["list"] == proposal["parts"]
+    wait(c, job_id, "failed", "done")
+    assert not list((tmp_path / "keys").iterdir())
+    assert not any(opus.encode() in p.read_bytes() for p in all_files(tmp_path))
+
+
+def test_the_calibration_cannot_change_while_the_part_list_waits(client, tmp_path, monkeypatch):
+    """While a job with LiDAR waits for its part list, a calibration upload or delete is refused (409, with what to
+    do): the new scale would block the list's confirmation. The list's confirmation goes on, and once the job no longer
+    waits, the calibration can change again. A job without LiDAR has no scale to block it, so its calibration can
+    change while its list waits (for a later build with LiDAR)."""
+    from test_webapp_lidar import POINTS, T_CAM_LIDAR
+
+    vlm_proposes(monkeypatch)
+    bag = scene_bag(tmp_path / "scene.bag")
+    c, cfg = client
+    login(c)
+    opus = "sk-ant-test-" + secrets.token_hex(16)
+    why = "the job waits for its part list; confirm the list or cancel the job first, then change the calibration"
+    for lidar in (True, False):
+        job_id = c.put("/api/upload", params={"name": "scene.bag"}, content=bag.read_bytes()).json()["id"]
+        J = cfg.runs / job_id
+        assert wait(c, job_id, "ready", "failed")["status"] == "ready"
+        url = f"/api/jobs/{job_id}/calibration"
+        if lidar:
+            r = c.put(url, params={"name": "calib.yaml", "lidar_topic": POINTS}, content=calibration_yaml(T_CAM_LIDAR))
+            assert r.status_code == 200, r.text
+        r = c.post(f"/api/jobs/{job_id}/start", json={**ARTICULATED, "agent": "opus", "api_key": opus,
+                                                      "parts_mode": "vlm_edit", **({"lidar": {"topic": POINTS}} if lidar else {})})
+        assert r.status_code == 200, r.text
+        job = wait(c, job_id, "review", "failed")
+        assert job["status"] == "review" and job["parts_review"] is True, job["error"]
+        if lidar:
+            assert job["stages"]["lidar"]["status"] == "done" and job["lidar_current"] is True
+            for refused in (c.put(url, params={"name": "other.yaml", "lidar_topic": POINTS},
+                                  content=calibration_yaml(np.eye(4))), c.delete(url)):
+                assert (refused.status_code, refused.json()["detail"]) == (409, why)
+            assert jobs.load(J)["calibration"]["name"] == "calib.yaml"
+            assert [p.name for p in (J / "lidar" / "calibration").iterdir()] == ["calib.yaml"]
+        else:
+            assert job["lidar"] is None
+            r = c.put(url, params={"name": "calib.yaml", "lidar_topic": POINTS}, content=calibration_yaml(T_CAM_LIDAR))
+            assert r.status_code == 200 and c.delete(url).status_code == 200
+        parts = c.get(f"/api/jobs/{job_id}/parts").json()["proposal"]["parts"]
+        assert c.post(f"/api/jobs/{job_id}/parts", json={"parts": parts}).json() == {"status": "queued", "from": "parts"}
+        job = wait(c, job_id, "failed", "done")
+        assert job["parts"]["confirmed"] is True and job["parts_review"] is False  # this test's parts stage fails
+        if lidar:
+            assert job["lidar_current"] is True and c.delete(url).json() == {"calibration": None}
 
 
 def test_manual_start_cancel_and_delete(client, tmp_path):
@@ -2036,6 +2307,311 @@ def test_app_js_360_video_setting():
         })()
         """, {"/api/jobs/j/frames": meta})
     assert out == {"ticked": [True, False], "sent": [True, False], "names": ["Wooden box", ""]}
+
+
+# ---- the articulated object's UI (README.md note 10): the part settings, the effort, the part list's review ----
+
+def test_app_js_parse_parts():
+    """parseParts reads "name > parent : joint" lines (and "name x3" for a count); formatParts writes them back. The
+    joints are harpor.parts.propose's: there are no soft parts."""
+    from harpor.parts import propose
+
+    out = run_app_js({"/api/jobs": []}, r"""
+        (() => {
+          const parts = parseParts("cabinet body\n\n  door > cabinet body : Revolute \r\ndrawer x3 > cabinet body : prismatic\nknob × 2 > door");
+          const errors = ["door > : revolute", "door > body : hinge", "> body", "a > b > c", "body\nlid > body :",
+            "body\npad > body : soft"].map((t) => {
+            try { parseParts(t); return null; } catch (e) { return e.message; }
+          });
+          console.log(JSON.stringify({ parts, text: formatParts(parts), again: parseParts(formatParts(parts)), errors,
+            empty: parseParts(" \n"), box: parseParts("box x"), joints: JOINTS }));
+        })()
+        """)
+    assert out["joints"] == list(propose.JOINTS)
+    assert out["parts"] == [{"name": "cabinet body", "parent": None, "joint": None, "count": 1},
+                            {"name": "door", "parent": "cabinet body", "joint": "revolute", "count": 1},
+                            {"name": "drawer", "parent": "cabinet body", "joint": "prismatic", "count": 3},
+                            {"name": "knob", "parent": "door", "joint": None, "count": 2}]
+    assert out["text"] == ("cabinet body\ndoor > cabinet body : revolute\ndrawer x3 > cabinet body : prismatic\n"
+                           "knob x2 > door : unknown")
+    assert out["again"][:3] == out["parts"][:3] and out["again"][3]["joint"] == "unknown"
+    joints = "the joint is one of revolute, prismatic, fixed, unknown"
+    assert out["errors"] == ["line 1: write the parent's name after >", "line 1: " + joints, "line 1: the part needs a name",
+                             "line 1: write the part as name > parent : joint", "line 2: " + joints, "line 2: " + joints]
+    assert out["empty"] == [] and out["box"] == [{"name": "box x", "parent": None, "joint": None, "count": 1}]
+
+
+def test_app_js_start_form_sends_the_parts():
+    """A rigid object's start body has no part settings. Articulated object shows who lists the parts; "I type them"
+    shows the typed list, required, and sends it parsed. Without an agent only "I type them" is left and the split
+    cannot be skipped, and the user's own choice comes back with the agent. Skip the split sends split false, only
+    with an agent. A typing error stays on the page, and nothing is sent."""
+    out = run_form_js("""
+        (async () => {
+          const sent = [], form = [];
+          const state = () => ({ box: $("#partsbox").hidden, list: $("#partlistbox").hidden,
+            noagent: $("#partsnoagent").hidden, required: $("#partlist").required, nosplit: $("#nosplit").disabled,
+            checked: partsModes.filter((r) => r.checked).map((r) => r.value), disabled: partsModes.map((r) => r.disabled) });
+          const pick = (i) => { agents.forEach((r, j) => { r.checked = j === i; }); agents[i].onchange(); };
+          const submit = async () => {
+            V = { id: "j", picks: [], view0: null };
+            Object.assign($("#key"), { value: "sk-typed" });
+            Object.assign($("#prompt"), { value: "box" });
+            Object.assign($("#nviews"), { value: "4" });
+            Object.assign($("#pause"), { checked: true });
+            posts.length = 0;
+            $("#startmsg").textContent = "";
+            await $("#startform").onsubmit({ preventDefault() {} });
+            sent.push(posts.length ? posts[0].body : $("#startmsg").textContent);
+          };
+          $("#nosplit").checked = false;
+          pick(0);
+          await submit();
+          $("#articulated").checked = true;
+          $("#articulated").onchange();
+          form.push(state());
+          partsModes[1].onchange();
+          form.push(state());
+          await submit();
+          pick(2);
+          form.push(state());
+          pick(0);
+          form.push(state());
+          partsModes[2].onchange();
+          $("#partlist").value = "box body\\nlid > box body : revolute\\ndrawer x2 > box body : prismatic";
+          $("#nosplit").checked = true;
+          await submit();
+          $("#partlist").value = "box body\\nlid > box body : hinge";
+          await submit();
+          pick(2);
+          $("#partlist").value = "box body\\nlid > box body";
+          await submit();
+          $("#articulated").checked = false;
+          $("#articulated").onchange();
+          form.push(state());
+          await submit();
+          console.log(JSON.stringify({ form, sent }));
+        })()
+        """)
+    rigid, vlm_edit, user, bad, none, rigid_none = out["sent"]
+    keys = {"articulated", "parts_mode", "parts", "split"}
+    assert not keys & set(rigid) and not keys & set(rigid_none) and rigid["agent"] == "astra"
+    vlm = {"box": False, "list": True, "noagent": True, "required": False, "nosplit": False, "checked": ["vlm"],
+           "disabled": [False, False, False]}
+    no_agent = {"box": False, "list": False, "noagent": False, "required": True, "nosplit": True, "checked": ["user"],
+                "disabled": [True, True, False]}
+    assert out["form"] == [vlm, {**vlm, "checked": ["vlm_edit"]}, no_agent, {**vlm, "checked": ["vlm_edit"]},
+                           {**no_agent, "box": True, "required": False}]
+    assert (vlm_edit["articulated"], vlm_edit["parts_mode"], vlm_edit["parts"], vlm_edit["api_key"]) == \
+        (True, "vlm_edit", [], "sk-typed") and "split" not in vlm_edit
+    assert (user["parts_mode"], user["agent"], user["split"]) == ("user", "astra", False) and user["parts"] == [
+        {"name": "box body", "parent": None, "joint": None, "count": 1},
+        {"name": "lid", "parent": "box body", "joint": "revolute", "count": 1},
+        {"name": "drawer", "parent": "box body", "joint": "prismatic", "count": 2}]
+    assert bad == "line 2: the joint is one of revolute, prismatic, fixed, unknown"
+    assert (none["agent"], none["api_key"], none["parts_mode"]) == ("none", None, "user") and "split" not in none
+    assert none["parts"] == [{"name": "box body", "parent": None, "joint": None, "count": 1},
+                             {"name": "lid", "parent": "box body", "joint": None, "count": 1}]
+
+
+def test_app_js_effort_follows_the_agent():
+    """The effort choice shows for the Claude agents only, with each one's own effort (agent_step.EFFORT) as its
+    default. GPT-6.2-Astra's Codex session always runs at xhigh and an agent of None has no model, so they have none.
+    Start sends the chosen level for a Claude agent, else null (the model's own), and the Settings tab shows the job's
+    effort again: the default for a job without one, or with an unknown one. The levels are steps.EFFORTS, the same in
+    index.html, after the agents."""
+    from harpor.webapp import agent_step
+
+    saved = [{"effort": "low"}, {"effort": None}, {}, {"effort": "extreme"}]
+    out = run_form_js("""
+        (async () => {
+          const form = [], sent = [], shown = [];
+          for (const [i, a] of agents.entries()) {
+            agents.forEach((r, j) => { r.checked = j === i; });
+            a.onchange();
+            form.push([a.value, $("#effortrow").hidden, $("#effortdefault").textContent]);
+            for (const level of ["", "max"]) {
+              $("#effort").value = level;
+              V = { id: "j", picks: [], view0: null };
+              Object.assign($("#key"), { value: "sk-typed" });
+              Object.assign($("#prompt"), { value: "box" });
+              Object.assign($("#nviews"), { value: "4" });
+              posts.length = 0;
+              await $("#startform").onsubmit({ preventDefault() {} });
+              sent.push([a.value, level, posts[0].body.effort]);
+            }
+          }
+          for (const extra of """ + json.dumps(saved) + """) {
+            V = { id: "j", picks: [], view0: null, job: { id: "j", kind: "video", status: "ready", mode: "auto", picks: [],
+              n_views: 4, agent: "opus", lidar: null, calibration: null, turntable: false, prompt: "box", ...extra } };
+            $("#effort").value = "high";
+            await loadFrames();
+            shown.push([$("#effort").value, $("#effortrow").hidden]);
+          }
+          console.log(JSON.stringify({ form, sent, shown, defaults: EFFORT_DEFAULT, levels: EFFORTS }));
+        })()
+        """, {"/api/jobs/j/frames": frames_meta()})
+    assert out["form"] == [["astra", True, "Default"], ["opus", False, "Default (xhigh)"], ["none", True, "Default"]]
+    assert out["sent"] == [["astra", "", None], ["astra", "max", None], ["opus", "", None], ["opus", "max", "max"],
+                           ["none", "", None], ["none", "max", None]]
+    assert out["shown"] == [["low", False], ["", False], ["", False], ["", False]]
+    assert out["defaults"] == agent_step.EFFORT and out["levels"] == list(steps.EFFORTS)
+    import re
+    html = (server.STATIC / "index.html").read_text()
+    select = re.search(r'<select id="effort">(.*?)</select>', html, re.S)[1]
+    assert re.findall(r'<option[^>]* value="(\w*)"', select) == ["", *steps.EFFORTS]
+    assert html.index('id="agents"') < html.index('id="effortrow"') < html.index('id="keylabel"')
+
+
+def test_app_js_part_list_panel():
+    """The panel of a job that waits for its part list: the VLM's list as text, its notes and view 0's
+    photo. Build sends the list as it is through continue, an edited list through POST /parts (a kept part
+    keeps the VLM's axis hint), and a typing error stays on the page. The status says that the part list waits, and an
+    articulated job's agent stage sets the joints."""
+    proposal = {"source": "vlm", "agent": "opus", "model": "claude-opus-5-5", "base": "body", "warnings": ["a warning"],
+                "parts": [{"name": "body", "parent": None, "joint": "fixed", "count": 1, "axis_hint": None},
+                          {"name": "lid", "parent": "body", "joint": "revolute", "count": 1,
+                           "axis_hint": "a hinge along the back top edge"}]}
+    replies = {"/api/jobs/j/parts": {"articulated": True, "noun": "wooden box", "waiting": True, "proposal": proposal,
+                                     "parts": {"mode": "vlm_edit", "list": [], "confirmed": False}, "checks": [],
+                                     "photo": "scene/sam3_wooden_box/check/f00012.jpg"}}
+    out = run_form_js("""
+        (async () => {
+          V = { id: "j" };
+          await loadParts();
+          const shown = { texts: [...texts], text: $("#partsedit").value, fig: $("#partsfig").hidden, photo: $("#partsphoto").src,
+            reset: $("#partsreset").hidden };
+          const stages = ["frames", ...BUILD].map((name) => ({ name, status: name === "propose" || BUILD.indexOf(name) < 7 ? "done" : "pending" }));
+          texts.length = 0;
+          renderState({ status: "review", stages, agent: "opus", key_ok: true, warnings: [], articulated: true, parts_mode: "vlm_edit",
+            parts_review: true });
+          const next = $("#jnext").textContent, title = document.title, waiting = texts.includes("Part list waiting");
+          $("#key2").value = "";
+          posts.length = 0;
+          await $("#partsbuild").onclick();
+          $("#partsedit").value = shown.text + "\\nflap > body : prismatic";
+          $("#partsedit").oninput();
+          const reset = $("#partsreset").hidden;
+          await $("#partsbuild").onclick();
+          $("#partsedit").value = "body\\nlid > body : hinge";
+          await $("#partsbuild").onclick();
+          const error = $("#partsmsg").textContent, sent = [...posts];
+          // A VLM's name may hold ":" or ">": the list as shown is confirmed without parsing it here.
+          V.parts = { proposal: { parts: [{ name: "body", parent: null, joint: "fixed", count: 1 },
+            { name: "door: left", parent: "body", joint: "revolute", count: 1 }] } };
+          V.partsText = formatParts(V.parts.proposal.parts);
+          $("#partsedit").value = V.partsText + "\\n";
+          posts.length = 0;
+          await $("#partsbuild").onclick();
+          $("#partsedit").value = "body\\nleft door > body : revolute";
+          await $("#partsbuild").onclick();
+          const labels = [stageLabel("agent", true), stageLabel("agent", false), stageLabel("propose"), stageLabel("parts"),
+            stageLabel("urdf")];
+          V = { id: "j" };  // act's refresh left a stand-in job
+          texts.length = 0;
+          renderState({ status: "running", current: "agent", stages, agent: "opus", key_ok: true, warnings: [], articulated: true });
+          renderState({ status: "running", current: "agent", stages, agent: "opus", key_ok: true, warnings: [], articulated: false });
+          renderState({ status: "running", current: "sam3d", stages, agent: "opus", key_ok: true, warnings: [], articulated: true });
+          console.log(JSON.stringify({ shown, next, title, waiting, reset, posts: sent, colon: posts, error, labels, build: BUILD,
+            running: texts.filter((t) => t.startsWith("Running")) }));
+        })()
+        """, replies)
+    shown = out["shown"]
+    assert "Claude Opus 5.5: 1 moving part. Base: body." in shown["texts"]
+    assert {"a warning", "lid", ": a hinge along the back top edge"} <= set(shown["texts"])
+    assert shown["text"] == "body\nlid > body : revolute" and shown["reset"] is True and shown["fig"] is False
+    assert shown["photo"] == "/api/jobs/j/file/scene/sam3_wooden_box/check/f00012.jpg"
+    assert out["next"] == "Check the part list, then Build."
+    assert out["waiting"] is True and out["title"].startswith("Part list waiting")
+    assert out["reset"] is False
+    assert out["posts"] == [
+        {"url": "/api/jobs/j/continue", "body": {"api_key": None}},
+        {"url": "/api/jobs/j/parts", "body": {"api_key": None, "parts": [
+            {"name": "body", "parent": None, "joint": None, "count": 1},
+            {"name": "lid", "parent": "body", "joint": "revolute", "count": 1, "axis_hint": "a hinge along the back top edge"},
+            {"name": "flap", "parent": "body", "joint": "prismatic", "count": 1}]}}]
+    assert out["error"] == "line 2: the joint is one of revolute, prismatic, fixed, unknown"
+    assert out["colon"] == [{"url": "/api/jobs/j/continue", "body": {"api_key": None}},
+                            {"url": "/api/jobs/j/parts", "body": {"api_key": None, "parts": [
+                                {"name": "body", "parent": None, "joint": None, "count": 1},
+                                {"name": "left door", "parent": "body", "joint": "revolute", "count": 1}]}}]
+    assert out["labels"] == ["agent sets the joints", "agent refinement", "part list", "part split (SAM 3)", "URDF"]
+    assert out["running"] == ["Running: agent sets the joints", "Running: agent refinement", "Running: mesh (MV-SAM3D)"]
+    assert out["build"] == steps.NAMES[steps.NAMES.index("extract"):] == jobs.BUILD  # lidar after da3
+
+
+def test_app_js_part_list_says_when_the_scale_is_stale():
+    """A job that waits for its part list while its scale is stale (lidar_current false, here because an older
+    estimator made the record): the server refuses to confirm the list (409), so the panel's first warning says so
+    and what to do, by the cause (lidar_stale; a Stray capture's is the estimator), and so does the line under the
+    status. A current scale, or a job without LiDAR, adds no line."""
+    proposal = {"source": "vlm", "agent": "opus", "model": "claude-opus-5-5", "base": "body", "warnings": ["a warning"],
+                "parts": [{"name": "body", "parent": None, "joint": "fixed", "count": 1, "axis_hint": None},
+                          {"name": "lid", "parent": "body", "joint": "revolute", "count": 1, "axis_hint": None}]}
+    replies = {"/api/jobs/j/parts": {"articulated": True, "noun": "wooden box", "waiting": True, "proposal": proposal,
+                                     "parts": {"mode": "vlm_edit", "list": [], "confirmed": False}, "checks": [], "photo": None}}
+    bag = {"kind": "rosbag", "lidar": {"kind": "rosbag", "topic": "/lidar/points"}}
+    jobs_ = [{**bag, "lidar_current": False, "lidar_stale": "estimator"},
+             {"kind": "stray", "lidar": {"kind": "stray"}, "lidar_current": False, "lidar_stale": "estimator"},
+             {**bag, "lidar_current": False, "lidar_stale": "calibration"},
+             {**bag, "lidar_current": True, "lidar_stale": None},
+             {"kind": "video", "lidar": None, "lidar_current": None, "lidar_stale": None}]
+    out = run_form_js(f"""
+        (async () => {{
+          const lines = Object.values(SCALE_STALE).map((x) => x.parts), shown = [];
+          for (const job of {json.dumps(jobs_)}) {{
+            V = {{ id: "j", job: {{ ...job, video: {{ name: "box" }} }} }};
+            texts.length = 0;
+            await loadParts();
+            const stages = ["frames", ...BUILD].map((name) => ({{ name, status: BUILD.indexOf(name) < 7 ? "done" : "pending" }}));
+            renderState({{ status: "review", stages, agent: "opus", key_ok: true, warnings: [], articulated: true,
+              parts_mode: "vlm_edit", parts_review: true }});
+            shown.push([texts.filter((t) => lines.includes(t)), texts.includes("a warning"), $("#jnext").textContent]);
+          }}
+          console.log(JSON.stringify(shown));
+        }})()
+        """, replies)
+    todo = " so Build cannot confirm this list. Cancel the job, then press Retry from lidar. The job finds the scale " \
+           "again, and the VLM lists the parts again."
+    new_way = "The app now finds the scale in a new way," + todo
+    stale, build = "The scale is out of date: cancel the job, then Retry from lidar.", "Check the part list, then Build."
+    assert out == [[[new_way], True, stale], [[new_way], True, stale],
+                   [["The calibration changed after the scale was found," + todo], True, stale], [[], True, build], [[], True, build]]
+
+
+def test_app_js_retry_goes_back_to_the_part_list():
+    """A job stopped while its part list waited ("VLM, then I check", propose done, the list not confirmed) shows Back
+    to part list, which posts a retry from propose: the server stops at the list again. A confirmed list, or one that
+    the VLM gave without the check, retries from parts. While such a job builds, the line under the status says that
+    it pauses for the part list, until propose is done."""
+    out = run_form_js("""
+        (async () => {
+          const out = { labels: [], from: [], next: [] };
+          const at = (status) => ["frames", ...BUILD].map((name) => ({ name, status: BUILD.indexOf(name) <= BUILD.indexOf(status)
+            ? "done" : "pending" }));
+          for (const [mode, confirmed] of [["vlm_edit", false], ["vlm_edit", true], ["vlm", false]]) {
+            V = { id: "j", job: { id: "j", video: { name: "box" }, lidar: null, parts: { mode, list: [], confirmed } } };
+            renderState({ status: "cancelled", stages: at("propose"), agent: "opus", key_ok: false, warnings: [],
+              articulated: true, parts_mode: mode, parts_review: false });
+            out.labels.push($("#retry").textContent);
+            $("#key2").value = "";
+            posts.length = 0;
+            await $("#retry").onclick();
+            out.from.push(posts[0].body.from);
+          }
+          V = { id: "j", job: { id: "j", video: { name: "box" }, lidar: null, auto_continue: true } };
+          for (const [mode, done] of [["vlm_edit", "place"], ["vlm_edit", "propose"], ["vlm", "place"]]) {
+            renderState({ status: "running", current: "x", stages: at(done), agent: "opus", key_ok: true, warnings: [],
+              articulated: true, parts_mode: mode, parts_review: false });
+            out.next.push($("#jnext").textContent);
+          }
+          console.log(JSON.stringify(out));
+        })()
+        """)
+    assert out["labels"] == ["Back to part list", "Retry from parts", "Retry from parts"]
+    assert out["from"] == ["propose", "parts", "parts"]
+    assert out["next"] == ["You can close this page. It pauses for the part list.", "You can close this page.",
+                           "You can close this page."]
 
 
 # ---- the LiDAR UI (README.md note 9): upload kinds, the LiDAR box, the review, the failure, the results ----
@@ -3579,14 +4155,14 @@ def test_index_html_tabs_and_their_panels():
     """The job page: the waiting panels, then the tab bar (Results, Downloads, Inputs, Settings, Log) with the
     WAI-ARIA roles and links, then the five panels in tab order, hidden until app.js picks one. Each panel has the
     few words it shows while it has nothing (the Settings one is set by app.js). The Results panel holds the viewers
-    and the facts, with no download link; the Settings heading is for screen readers only."""
+    and the facts, then the part masks, with no download link; the Settings heading is for screen readers only. The
+    part settings follow the agent's: its effort, the key, then the articulated object's box, hidden until it is ticked."""
     els = page_ids()
     order = [a["id"] for _, a in els]
     at = {a["id"]: (tag, a) for tag, a in els}
     panels = ["results", "downloads", "input", "frames", "run"]
-    for waiting in ("lidarfail", "topics", "review"):
+    for waiting in ("lidarfail", "topics", "review", "partsreview"):
         assert order.index(waiting) < order.index("tabs"), waiting
-    assert not {"partsreview", "partchecks", "articulated", "partsbox"} & set(at)  # no part list, no part masks
     assert [order.index(p) for p in panels] == sorted(order.index(p) for p in panels) and order.index("tabs") < order.index("results")
     assert at["tabs"][1]["role"] == "tablist" and at["tabs"][1]["aria-label"] == "Job sections" and "hidden" in at["tabs"][1]
     html = (server.STATIC / "index.html").read_text()
@@ -3619,15 +4195,30 @@ def test_index_html_tabs_and_their_panels():
     for child in ("runsum", "stages", "log"):
         assert inside(child, "run"), child
     assert order.index("retry") < order.index("tabs") and order.index("cancel") < order.index("tabs")  # in the job's header
-    # Results: the 360 video, the viewers, then the facts, and no download links.
-    assert [order.index(x) for x in ("resultsbody", "spin", "viewers", "facts2")] == \
-        sorted(order.index(x) for x in ("resultsbody", "spin", "viewers", "facts2"))
+    # Results: the 360 video, the viewers, then the facts and the part masks, and no download links.
+    assert [order.index(x) for x in ("resultsbody", "spin", "viewers", "facts2", "partchecks")] == \
+        sorted(order.index(x) for x in ("resultsbody", "spin", "viewers", "facts2", "partchecks"))
     assert order.index("spin") == order.index("resultsbody") + 1
     # The 360 video is asked for in the settings, off at first, before the review box.
     assert inside("turntable", "frames") and order.index("lidarbox") < order.index("turntable") < order.index("pause")
     assert at["turntable"][0] == "input" and at["turntable"][1]["type"] == "checkbox" and "checked" not in at["turntable"][1]
     assert '<label class="check"><input type="checkbox" id="turntable"> Make a 360 video</label>' in html
     assert inside("viewers", "results") and inside("downloadsbody", "downloads") and "todl" not in html
+    # The part list's Undo edits is a full-height button, like the review bar's, and its editor is labelled.
+    assert at["partsreset"][1]["class"] == "secondary" and "hidden" in at["partsreset"][1]
+    assert at["partsreview"][1]["class"] == "panel" and "hidden" in at["partsreview"][1]
+    assert '<label for="partsedit">Parts, one per line</label>' in html and at["partsbar"][1]["class"] == "stickybar"
+    # The settings: the agent, its effort, the key, then the articulated object's box with who lists the parts, the
+    # typed list and the split; all of it before the LiDAR box.
+    settings = ["agents", "effortrow", "effort", "keylabel", "articulated", "partsbox", "partsmodes", "partsnoagent",
+                "partlistbox", "partlist", "nosplit", "lidarbox"]
+    assert [order.index(x) for x in settings] == sorted(order.index(x) for x in settings)
+    assert all(inside(x, "frames") for x in settings)
+    assert "hidden" in at["effortrow"][1] and "hidden" in at["partsbox"][1] and at["partsbox"][1]["class"] == "subbox"
+    assert '<label class="check"><input type="checkbox" id="articulated" aria-controls="partsbox"> Articulated object' in html
+    assert re.findall(r'<input type="radio" name="partsmode" value="(\w+)"', html) == list(steps.PARTS_MODES)
+    assert at["articulated"][1]["type"] == at["nosplit"][1]["type"] == "checkbox"
+    assert "checked" not in at["articulated"][1] and "checked" not in at["nosplit"][1]
     # The ring's legend: short marks on screen, the same in words for a screen reader, with the views it leaves out.
     legend = re.search(r'<figure class="ringbox">.*?<figcaption class="hint">(.*?)</figcaption>', html, re.S).group(1)
     assert ('<span aria-hidden="true">Top view: ● picked, ■ always use, ○ available, × left out, ★ view 0, + object'
@@ -4159,7 +4750,7 @@ def test_app_js_help_link_follows_the_screen():
           V = { id: "j" };
           location._hash = "#/job/j";
           show("job");
-          const panels = ["lidarfail", "topics", "review"];
+          const panels = ["lidarfail", "topics", "review", "partsreview"];
           for (const x of panels) $("#" + x).hidden = true;
           renderState(st("done", ["topics", "frames", ...BUILD]));
           out.tabs = [href];
@@ -4184,12 +4775,12 @@ def test_app_js_help_link_follows_the_screen():
               "/api/jobs/gone": {"__status": 404, "detail": "no such job"}})
     assert out["list"] == "help.html#add-job"
     assert out["tabs"] == ["help.html#" + x for x in ("results", "downloads", "inputs", "settings", "status")]
-    assert out["panels"] == ["help.html#" + x for x in ("review", "topics", "lidar")]
+    assert out["panels"] == ["help.html#" + x for x in ("parts", "review", "topics", "lidar")]
     assert out["back"] == "help.html#inputs"
     assert out["refresh"] == [False, "inputs", "help.html#review"]
     assert out["gone"] == "no such job" and out["goneHref"] == "help.html"
     # tests/test_help_page.py checks that help.html has each of these sections.
-    assert sorted(out["at"].values()) == sorted(["add-job", "lidar", "topics", "review", "results", "downloads",
+    assert sorted(out["at"].values()) == sorted(["add-job", "lidar", "topics", "review", "parts", "results", "downloads",
                                                  "inputs", "settings", "status"])
     css = (server.STATIC / "style.css").read_text()
     rule = lambda sel: re.search(r"(?:^|\n)" + re.escape(sel) + r" \{([^}]*)\}", css).group(1)  # noqa: E731
@@ -4459,6 +5050,237 @@ def test_app_js_results_of_a_session_in_rounds():
     assert '["agent/evidence.json", "evidence.json"]' in (server.STATIC / "app.js").read_text()
 
 
+def test_app_js_results_of_an_articulated_job():
+    """The split parts and the agent's parts with joints side by side, the links, base and joints of the MJCF,
+    the agent's joint count, the mass of every link and the parts the split missed; the new files are in the
+    Downloads tab, not in Results. Without the agent the parts are welded into one body, and a link without voxels is
+    left out of the mass. A rigid job's part stages show as turned off, and its agent stage refines."""
+    mjcf = {"name": "wooden_box", "root": "body", "fixed_base": False, "welded": {},
+            "inertial": {"mass": 2.5, "com": [-1.51e-18, 0.01, 0.1], "fullinertia": [0.01] * 6},  # float noise in x
+            "links": {"body": {"source": "vomp", "inertial": {"mass": 2.0, "com": [0, 0, 0.1], "fullinertia": [0.01] * 6}},
+                      "lid": {"source": "hull", "inertial": {"mass": 0.5, "com": [0, 0, 0.2], "fullinertia": [0.001] * 6}}},
+            "joints": [{"child": "lid", "parent": "body", "type": "revolute", "pos": [0, 0.1, 0.2], "axis": [-1, 0, 0],
+                        "range": [0.0, 1.5]}]}
+    summary = {"rigid_body": {"mass": 2.0, "com": [0, 0, 0.1]}, "median": {"density_kg_m3": 600.0},
+               "links_skipped": {"lid": "no occupied voxel"}}
+    parts = {"parts": [{"name": "body", "status": "found"}, {"name": "lid", "status": "found"},
+                       {"name": None, "prompt": "drawer", "status": "not_found", "why": "no SAM 3 mask in any view"}]}
+    files = ["run/posed.glb", "run/parts.glb", "run/parts.json", "refined.glb", "physics/summary.json",
+             "physics/mjcf/mjcf.json", "physics/urdf/model.urdf", "results.zip"]
+    job = {"id": "j", "status": "done", "articulated": True, "agent": "opus", "files": files,
+           "stages": {"agent": {"status": "done"}},
+           "agent_result": {"source": "finish", "verdict": "articulated", "reason": "the lid hinges", "limitations": [],
+                            "exit": "exited", "agent": "claude", "model": "claude-opus-5-5", "mode": "articulation",
+                            "counts": {"exports": 1, "reviews": 0, "checkpoints": 0, "joints": 2, "articulation_reviews": 1},
+                            "joints_delivered": 1}}
+    off = {"id": "k", "articulated": True, "agent": "none", "files": ["run/posed.glb", "run/parts.glb", "physics/summary.json",
+                                                                       "physics/mjcf/mjcf.json"], "agent_result": None,
+           "stages": {"agent": {"status": "skipped", "note": "turned off: without the agent the parts get no joints, "
+                                                              "so physics welds them into one body"}}}
+    replies = {"/api/jobs": [], "/api/jobs/j/file/physics/mjcf/mjcf.json": mjcf, "/api/jobs/j/file/physics/summary.json": summary,
+               "/api/jobs/j/file/run/parts.json": parts,
+               "/api/jobs/j/parts": {"checks": ["run/parts/sam3/check/0.jpg", "run/parts/sam3/check/1.jpg"]},
+               "/api/jobs/k/file/physics/mjcf/mjcf.json": {"name": "wooden_box", "inertial": mjcf["inertial"]},
+               "/api/jobs/k/file/physics/summary.json": summary}
+    unchanged = {**job, "agent_result": {**job["agent_result"], "verdict": "unchanged", "joints_delivered": 0}}
+    no_counts = {**job, "agent_result": {k: v for k, v in job["agent_result"].items() if k not in ("counts", "joints_delivered")}}
+    stages = [{"name": "frames", "status": "done"}] + [
+        {"name": n, "status": "skipped", "note": "turned off: rigid object"} for n in ("propose", "parts")] + [
+        {"name": "agent", "status": "done"}]
+    out = run_app_js(replies, """
+        (async () => {
+          V = { id: "j" };
+          await renderResults(""" + json.dumps(job) + """);
+          const art = [...texts];
+          texts.length = 0;
+          renderDownloads(""" + json.dumps(job) + """);
+          const dl = [...texts];
+          texts.length = 0;
+          V = { id: "k" };
+          await renderResults(""" + json.dumps(off) + """);
+          const none = [...texts];
+          texts.length = 0;
+          renderState({ status: "done", stages: """ + json.dumps(stages) + """, agent: "astra", articulated: false });
+          const state = [...texts];
+          texts.length = 0;
+          V = { id: "j" };  // the agent kept the split parts as they were: no joints
+          await renderResults(""" + json.dumps(unchanged) + """);
+          const same = [...texts];
+          texts.length = 0;
+          await renderResults(""" + json.dumps(no_counts) + """);
+          console.log(JSON.stringify({ art, dl, none, state, unchanged: same, no_counts: [...texts] }));
+        })()
+        """)
+    art = out["art"]
+    for t in ("Split parts", "Parts with joints (Claude Opus 5.5)", "articulated (finish)",
+              "Joints", "1", "Joint changes", "2", "Links", "2: body, lid", "Base", "body, free to move",
+              "Joint of lid", "turns on body, 0° to 86°", "Mass", "2.50 kg", "Center of mass", "0.000, 0.010, 0.100 m",
+              "Density (median)", "600 kg/m³", "Link masses",
+              "body 2.00 kg, lid 0.500 kg (from hulls)", "Parts not split off", "drawer (no SAM 3 mask in any view)",
+              "Part masks (2)", "One color per part.", "part masks in view 0", "part masks in view 1"):
+        assert t in art, t
+    assert "Mass note" not in art  # the MJCF's mass covers the link without voxels
+    assert not {"parts.glb", "model.urdf", "results.zip"} & set(art)  # no downloads in Results
+    assert {"parts.glb", "parts.json", "model.urdf", "results.zip", "Meshes", "Simulation", "Records"} <= set(out["dl"])
+    assert out["none"].count("off (parts welded into one body)") == 1 and "1 (no joints, one rigid body)" in out["none"]
+    assert "Mass note" in out["none"] and "Leaves out lid (no occupied voxel)" in out["none"]
+    assert out["state"].count("turned off: rigid object") == 2 and out["state"].count("skipped") == 2
+    assert "agent refinement" in out["state"] and "agent sets the joints" not in out["state"]
+    assert "Agent result, no joints (Claude Opus 5.5)" in out["unchanged"] and "unchanged (no joints) (finish)" in out["unchanged"]
+    assert not any(t.startswith("Parts with joints") for t in out["unchanged"])
+    no_counts = out["no_counts"]  # an older result: the rows say what they lack ("dt", label, "dd", value)
+    assert no_counts[no_counts.index("Joints") + 2] == "?" and no_counts[no_counts.index("Joint changes") + 2] == "?"
+
+
+ART_MJCF = {"name": "cabinet", "root": "body", "fixed_base": True,
+            "inertial": {"mass": 12.5, "com": [0.0, 0.01, 0.4], "fullinertia": [0.1] * 6},
+            "links": {"body": {"source": "vomp", "inertial": {"mass": 10.0, "com": [0, 0, 0.4], "fullinertia": [0.1] * 6}},
+                      "door": {"source": "vomp", "inertial": {"mass": 1.5, "com": [0, 0.2, 0.4], "fullinertia": [0.01] * 6}},
+                      "drawer": {"source": "vomp", "inertial": {"mass": 0.9, "com": [0, 0, 0.2], "fullinertia": [0.01] * 6}},
+                      "knob": {"source": "hull", "inertial": {"mass": 0.1, "com": [0, 0.3, 0.4], "fullinertia": [1e-4] * 6}}},
+            "joints": [{"child": "door", "parent": "body", "type": "revolute", "range": [0.0, 1.5]},
+                       {"child": "drawer", "parent": "body", "type": "prismatic", "range": [0.0, 0.3]},
+                       {"child": "body", "parent": "world", "type": "fixed"}],
+            "welded": {"knob": "door"}}
+ART_ROUNDS_RESULT = {
+    **OPUS_RESULT, "verdict": "articulated", "reason": "the door hinges and the drawer slides", "mode": "articulation",
+    "counts": {"exports": 2, "reviews": 1, "checkpoints": 0, "joints": 4, "parts_added": 1, "faces_moved": 0,
+               "articulation_reviews": 2},
+    "joints_delivered": 3, "simulations": 2,
+    "rounds": [{"round": 1, "kind": "build", "outcome": "fail", "scope": "structural", "candidate": None, "findings": []},
+               {"round": 2, "kind": "replan", "outcome": None, "scope": None, "candidate": None, "findings": []},
+               {"round": 3, "kind": "repair", "outcome": "pass", "scope": "none", "findings": [],
+                "candidate": {"version": 2, "source": "finish", "verdict": "articulated"}}],
+    "candidate": {"version": 2, "round": 3, "kind": "repair", "outcome": "pass", "why": "the only eligible candidate"},
+    "requirements": {"pass": 2, "fail": 0, "inconclusive": 1, "unassessed": 2},
+    "judge": {"outcome": "pass", "reason": "<img src=x onerror=alert(1)> the door swings and the drawer slides",
+              "findings": []},
+    "surface": {"shares": {"present": 0.995, "retained": 0.98, "modified": 0.015, "unresolved": 0.0}, "findings": []}}
+ART_EVIDENCE = {
+    "requirements": [{"id": f"r{k}", "prompt": p, "status": s} for k, (p, s) in enumerate(
+        [("door", "found"), ("drawer", "found"), ("flap", "not_found"), ("knob", "not_found"), ("door", "found")], 1)],
+    "candidates": [{"version": 1, "records": [{"requirement": "r1", "target": ["door"], "joint": "revolute",
+                                                "outcome": "fail", "measured": {}}]},
+                   "not a record",
+                   {"version": 2, "records": [
+                       {"requirement": "r1", "target": ["door"], "joint": "revolute", "required": True, "outcome": "pass",
+                        "measured": {"type": "revolute", "achieved": [0.0, 1.5]}},
+                       {"requirement": "r2", "target": ["drawer"], "joint": "prismatic", "required": True,
+                        "outcome": "inconclusive", "measured": {"type": "prismatic", "achieved": [0.0, 0.3]}},
+                       {"requirement": "r3", "target": ["flap_2"], "joint": "revolute", "required": True, "outcome": "pass",
+                        "measured": {"type": "revolute", "achieved": [0.0, 1.5]}},
+                       {"requirement": "r4", "target": ["knob"], "joint": "unknown", "required": True,
+                        "outcome": "unassessed", "measured": {}},
+                       {"requirement": "r5", "target": ["door_2"], "joint": "revolute", "required": False,
+                        "outcome": "unassessed", "measured": {}}, "not a record"]}],
+    "selected": {"version": 2}}
+
+
+def test_app_js_results_facts_rows_of_an_articulation():
+    """The facts of an articulated Opus job that ran in rounds, in their order: the parts the split missed, the agent's
+    verdict, joints and joint changes, then Rounds, Requirements (met of all), one row per requirement of
+    agent/evidence.json (the delivered candidate's records, with the outcome and what the check measured), the judge's
+    verdict with its reason and Surface retained; then the links, the base and each part's joint, the welded part's,
+    the mass of the whole object and of each link, the materials and the friction. Agent and VLM text stays text. A
+    result whose keys are not of the expected kinds leaves out what they cannot give, and an evidence file that does not
+    parse leaves out the requirement rows alone. help.html (#results, #agent, #parts, #joints, #physics) explains each
+    label."""
+    job, replies = results_job()
+    replies.update({"/api/jobs/a/file/physics/mjcf/mjcf.json": ART_MJCF, "/api/jobs/a/file/agent/evidence.json": ART_EVIDENCE,
+                    "/api/jobs/a/file/run/parts.json": {"parts": [
+                        {"name": "body", "status": "found"}, {"name": "door", "status": "found"},
+                        {"name": None, "prompt": "handle", "status": "dropped_small", "why": "under 0.3% of the surface"}]},
+                    "/api/jobs/a/parts": {"checks": ["run/parts/sam3/check/0.jpg"]}})
+    art = {**job, "articulated": True, "agent_result": ART_ROUNDS_RESULT,
+           "files": [*job["files"], "run/parts.glb", "run/parts.json", "agent/evidence.json"]}
+    odd = {**art, "agent_result": {**ART_ROUNDS_RESULT, "requirements": None, "judge": "pass", "rounds": "3"}}
+    out = run_dom_js("""
+        (async () => {
+          const out = {}, rows = () => $("#facts2").kids[0].kids.map((k) => [k.textContent, k.kids.every((x) => typeof x === "string")]);
+          for (const [name, job] of Object.entries(""" + json.dumps({"art": art, "odd": odd, "unread": art}) + """)) {
+            const fetch0 = fetch;
+            if (name === "unread") fetch = async (url) => url.endsWith("/agent/evidence.json")
+              ? { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } }
+              : fetch0(url);
+            V = { id: job.id };
+            await renderResults(job);
+            out[name] = rows();
+            out[name + "Checks"] = $("#partchecks").kids.length;
+            out[name + "Viewers"] = $("#viewers").kids.map((f) => f.kids[0].textContent);
+            fetch = fetch0;
+          }
+          console.log(JSON.stringify(out));
+        })()
+        """, replies)
+    assert all(text for name in ("art", "odd", "unread") for _, text in out[name])  # each dt and dd holds only text
+    pairs = lambda name: [(out[name][i][0], out[name][i + 1][0]) for i in range(0, len(out[name]), 2)]  # noqa: E731
+    assert pairs("art") == [
+        ("Metric scale", "×1.250 from LiDAR (/lidar/points, 8 views, spread 1.0%)"), ("Mask IoU", "0.820"),
+        ("Parts not split off", "handle (under 0.3% of the surface)"), ("Agent", "Claude Opus 5.5 (claude-opus-5-5)"),
+        ("Agent verdict", "articulated (finish)"), ("Agent reason", "the door hinges and the drawer slides"),
+        ("Limitation", "the back is a guess"), ("Limitation", "the handles are smoothed"), ("Joints", "3"),
+        ("Joint changes", "4"),
+        ("Rounds", "3 (build fail, replan, repair pass); delivered round 3's candidate"),
+        ("Requirements", "2 of 5 met"),
+        ("Requirement r1", "door, revolute: pass, clear from 0° to 86°"),
+        ("Requirement r2", "drawer, prismatic: inconclusive, clear from 0.0 to 30.0 cm"),
+        ("Requirement r3", "flap_2 (cut out by the agent), revolute: pass, clear from 0° to 86°"),
+        ("Requirement r4", "knob (not split off), unknown: unassessed"),
+        ("Requirement r5", "door_2, revolute: unassessed, not required"),
+        ("Judge", "pass: <img src=x onerror=alert(1)> the door swings and the drawer slides"),
+        ("Surface retained", "99.5% kept: 98.0% as it was, 1.5% changed"),
+        ("Agent tokens", "1,000 input, 500 output, 9,000 cache read, 800 cache write in 9 turns"),
+        ("Agent cost (estimate)", "about $0.31"), ("Links", "4: body, door, drawer, knob"),
+        ("Base", "body, fixed to the world"), ("Joint of door", "turns on body, 0° to 86°"),
+        ("Joint of drawer", "slides on body, 0.0 to 30.0 cm"), ("Joint of body", "fixed to world"),
+        ("Joint of knob", "none (welded to door)"), ("Mass", "12.5 kg"), ("Center of mass", "0.000, 0.010, 0.400 m"),
+        ("Link masses", "body 10.0 kg, door 1.50 kg, drawer 0.900 kg, knob 0.100 kg (from hulls)"),
+        *VOMP_ROWS[2:], ("Friction", "0.45 for painted plywood (range 0.3 to 0.6, estimated by Claude Opus 5.5)")]
+    assert out["artChecks"] == 1
+    # The posed mesh, the split parts, then the agent's parts with their joints.
+    assert out["artViewers"] == ["Posed mesh: loading", "Split parts: loading", "Parts with joints (Claude Opus 5.5): loading"]
+    odd = [k for k, _ in pairs("odd")]
+    assert not [k for k in odd if k in ("Rounds", "Requirements", "Judge") or k.startswith("Requirement ")]
+    assert "Surface retained" in odd and "Joint changes" in odd
+    unread = pairs("unread")
+    assert [k for k, _ in unread] == [k for k, _ in pairs("art") if not k.startswith("Requirement ")]
+
+
+def test_app_js_names_a_part_that_was_not_split_off():
+    """A part of the list that the split did not find has the name reserved for its link as its record's target.
+    The row says whether the agent created that link: cut out by the agent, or not split off (the check's
+    part_missing). A found part and a record from before the reserves read as they did."""
+    ev = {"requirements": [{"id": "r1", "prompt": "lid", "status": "found"},
+                           {"id": "r2", "prompt": "flap", "status": "not_found", "reserve": "flap_3"},
+                           {"id": "r3", "prompt": "knob", "status": "not_found"}]}
+    rec = lambda rid, target, outcome, **more: {"requirement": rid, "target": target, "joint": "revolute",  # noqa: E731
+                                                "outcome": outcome, "measured": {}, **more}
+    records = [rec("r1", ["lid"], "pass"), rec("r2", ["flap_3"], "pass", measured={"achieved": [0, 1.5]}),
+               rec("r2", ["flap_3"], "fail", findings=[{"code": "part_missing"}]),
+               rec("r2", ["flap_3"], "fail", findings=[{"code": "joint_missing"}]),
+               rec("r2", ["flap_3"], "unassessed"), rec("r3", [], "unassessed")]
+    out = run_dom_js("console.log(JSON.stringify(" + json.dumps(records) + ".map((r) => requirementText(r, "
+                     + json.dumps(ev) + "))))", {})
+    assert out == ["lid, revolute: pass", "flap_3 (cut out by the agent), revolute: pass, clear from 0° to 86°",
+                   "flap (not split off), revolute: fail", "flap_3 (cut out by the agent), revolute: fail",
+                   "flap (not split off), revolute: unassessed", "knob (not split off), revolute: unassessed"]
+
+
+def test_app_js_shows_a_reduced_range():
+    """The part list's range is graded: a joint that reaches less of it still passes, and the row says how much
+    it reaches of what the part list estimated. A record without the grade, or with one of the wrong kind, reads
+    as before."""
+    ev = {"requirements": [{"id": "r1", "prompt": "lid", "status": "found"}]}
+    rec = lambda measured: {"requirement": "r1", "target": ["lid"], "joint": "revolute", "outcome": "pass",  # noqa: E731
+                            "measured": measured}
+    records = [rec({"achieved": [-1.3, 2.3], "reduced": {"span": 3.6, "target": 4.712, "share": 0.764}}),
+               rec({"achieved": [0, 1.5]}), rec({"achieved": [0, 1.5], "reduced": "yes"})]
+    out = run_dom_js("console.log(JSON.stringify(" + json.dumps(records) + ".map((r) => requirementText(r, "
+                     + json.dumps(ev) + "))))", {})
+    assert out == ["lid, revolute: pass, clear from -74° to 132°, reduced: 206° of the 270° that the part list estimated",
+                   "lid, revolute: pass, clear from 0° to 86°", "lid, revolute: pass, clear from 0° to 86°"]
+
+
 def test_app_js_viewer_says_while_its_mesh_loads():
     """Until its mesh shows, a viewer's box says "Loading the mesh" in model-viewer's poster slot, hidden from a
     screen reader, and its caption says "loading" where the size goes. Once the mesh loads, the caption gives its
@@ -4637,7 +5459,8 @@ def test_app_js_new_build_and_another_job_take_the_360_video_away():
 
 # ---- the Downloads tab (app.js renderDownloads) ----
 
-DL_SIZES = {"results.zip": 12_345_678, "run/posed.glb": 1_234_567, "refined.glb": 2_500_000,
+DL_SIZES = {"results.zip": 12_345_678, "run/posed.glb": 1_234_567, "run/parts.glb": 1_200_000, "run/parts.json": 9_876,
+            "refined.glb": 2_500_000,
             "physics/aligned.glb": 1_300_000, "turntable/turntable.mp4": 2_100_000,
             "physics/urdf/model.urdf": 4_321, "run/placement.json": 5_678,
             "physics/summary.json": 3_210, "pool/lidar.json": 45_678, "selection.json": 812,
@@ -4659,7 +5482,7 @@ def test_app_js_downloads_tab():
         "a": {**job, "status": "done", "files": every, "sizes": DL_SIZES},
         "r": {"id": "r", "status": "done", "agent": "none", "agent_result": None,
               "files": [f for f in every if f not in ("refined.glb", "pool/lidar.json", "turntable/turntable.mp4",
-                                                      "agent/evidence.json")]
+                                                      "agent/evidence.json", *RIGID_SKIPS)]
               + ["frames/preview.mp4"], "sizes": {k: v for k, v in DL_SIZES.items() if k != "physics/aligned.glb"}},
         "v": {"id": "v", "status": "review", "files": ["selection.json", "pool/lidar.json"], "sizes": DL_SIZES},
         "f": {"id": "f", "status": "failed", "files": ["selection.json", "run/posed.glb", "run/placement.json"]},
@@ -4667,7 +5490,7 @@ def test_app_js_downloads_tab():
         # No model.urdf in files: results.zip has no urdf/ (jobs.package zips what exists).
         "u": {"id": "u", "status": "done", "agent": "none", "agent_result": None,
               "files": [f for f in every if f not in ("physics/urdf/model.urdf", "turntable/turntable.mp4",
-                                                      "agent/evidence.json")]},
+                                                      "agent/evidence.json", *RIGID_SKIPS)]},
         "y": {"id": "y", "status": "ready", "files": [], "sizes": {}},
         "z": {"id": "z", "status": "analyzing", "files": [], "sizes": {}},
         "n": {"id": "n", "status": "cancelled", "files": [], "sizes": {}},
@@ -4717,8 +5540,9 @@ def test_app_js_downloads_tab():
     assert all(g["labelled"] and g["tag"] == "h3" and g["cls"] == ["dlgroup", "ul", "dlist"] for g in a["groups"])
     rows = [r for g in a["groups"] for r in g["rows"]]
     assert [(r["name"], r["size"]) for r in rows] == [
-        ("results.zip", "12.3 MB"), ("posed.glb", "1.2 MB"), ("refined.glb", "2.5 MB"), ("aligned.glb", "1.3 MB"),
-        ("turntable.mp4", "2.1 MB"), ("model.urdf", "4.3 KB"), ("placement.json", "5.7 KB"), ("summary.json", "3.2 KB"),
+        ("results.zip", "12.3 MB"), ("posed.glb", "1.2 MB"), ("parts.glb", "1.2 MB"), ("refined.glb", "2.5 MB"),
+        ("aligned.glb", "1.3 MB"), ("turntable.mp4", "2.1 MB"), ("model.urdf", "4.3 KB"), ("placement.json", "5.7 KB"),
+        ("parts.json", "9.9 KB"), ("summary.json", "3.2 KB"),
         ("lidar.json", "46 KB"), ("selection.json", "812 B"), ("mjcf.json", "6.8 KB"), ("evidence.json", "4.2 KB")]
     by_name = {r["name"]: r for r in rows}
     assert sorted(r["href"] for r in rows) == sorted(f"/api/jobs/a/file/{p}" for p in every)
@@ -4757,12 +5581,12 @@ def test_app_js_downloads_tab():
 def test_app_js_downloads_survive_a_results_file_that_does_not_parse():
     """A result file that does not parse (a cut write after a kill or a full disk) does not stop drawJob: the
     Downloads tab still lists the files, with the sentence that the build stopped first, the facts say what could
-    not be read, and the Inputs tab still draws."""
+    not be read, the check images of an earlier draw go, and the Inputs tab still draws."""
     job = {"id": "j", "status": "failed", "video": {"name": "x.mp4"}, "prompt": "box", "source": {"kind": "video"},
            "stages": {"frames": {"status": "pending"}, "agent": {"status": "pending"}, "select": {"status": "done"}},
            "progress": [], "files": ["run/posed.glb", "run/placement.json", "selection.json"],
            "sizes": {"run/posed.glb": 1_200_000, "run/placement.json": 5_700, "selection.json": 23_000},
-           "agent": "none", "agent_result": None}
+           "agent": "none", "agent_result": None, "articulated": False, "parts_review": False}
     out = run_dom_js("""
         (async () => {
           const fetch0 = fetch;
@@ -4770,6 +5594,7 @@ def test_app_js_downloads_survive_a_results_file_that_does_not_parse():
             ? { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } }
             : fetch0(url);
           V = { id: "j" };
+          $("#partchecks").replaceChildren(new Elem("details"));  // the check images of an earlier draw
           let err = null;
           try { await drawJob(""" + json.dumps(job) + """); } catch (e) { err = String(e); }
           const kids = $("#downloadsbody").kids;
@@ -4777,7 +5602,7 @@ def test_app_js_downloads_survive_a_results_file_that_does_not_parse():
             groups: kids.filter((k) => k.cls.has("dlgroup")).map((g) => [g.kids[0].textContent,
               g.kids[g.kids.length - 1].kids.map((li) => li.kids[0].textContent)]),
             note: kids.filter((k) => k.cls.has("dlnote")).map((k) => k.textContent), facts: $("#facts2").textContent,
-            results: [$("#resultsbody").hidden, $("#resultsnone").hidden],
+            checks: $("#partchecks").kids.length, results: [$("#resultsbody").hidden, $("#resultsnone").hidden],
             inputs: [$("#inputbody").hidden, $("#inputnone").hidden], unread: RESULTS_UNREAD, stopped: FILES_STOPPED }));
         })()
         """)
@@ -4785,7 +5610,7 @@ def test_app_js_downloads_survive_a_results_file_that_does_not_parse():
     assert (out["body"], out["none"]) == (False, True)
     assert out["groups"] == [["Meshes", ["posed.glb"]], ["Records", ["placement.json", "selection.json"]]]
     assert out["note"] == [out["stopped"]]
-    assert out["facts"] == out["unread"] + "Unexpected end of JSON input"
+    assert out["facts"] == out["unread"] + "Unexpected end of JSON input" and out["checks"] == 0
     assert out["results"] == [False, True]  # the viewer still shows
     assert out["inputs"] == [True, False]  # drawJob went on past the results
 
@@ -4845,4 +5670,5 @@ def test_style_css_downloads():
     wide = css[css.index("@media (min-width: 1100px)"):]
     wide = wide[:wide.index("\n}\n")]
     assert re.search(r"#resultsbody\.onefig \{[^}]*display: grid", wide)
-    assert "#partchecks" not in css and ".partsbox" not in css
+    assert re.search(r"#resultsbody\.onefig > #partchecks \{[^}]*grid-column: 1 / -1", wide)  # under both columns
+    assert ".partsbox" not in css  # the part settings use the LiDAR settings' .subbox

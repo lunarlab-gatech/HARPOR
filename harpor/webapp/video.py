@@ -45,7 +45,12 @@ outside 30 to 225).
 
 extract writes the pool, the candidates plus the user's picks in manual mode, each pick snapped to
 the sharpest frame within 0.25 s, as J/scene/images/f<idx:05d>.png (full size, upright), and
-J/frames/pool.json {pool, names, picks: {user frame: snapped frame}}.
+J/frames/pool.json {pool, names, picks: {user frame: snapped frame}}. A rosbag job with job.json "undistort"
+writes pinhole frames instead: each frame is remapped from the calibration's K, D and distortion model
+(lidar_scale.undistort_map) to a pinhole camera of the same size, with one focal length (the mean of fx and fy)
+and the principal point at the centre, since MV-SAM3D and Depth Anything 3 expect pinhole images. That K goes to
+J/frames/undistort.json (undistortion), and the lidar stage projects with it and no distortion. The thumbnails,
+the preview and the sharpness above stay those of the raw frames.
 
 Frames are numbered in display order and timed by their own timestamps, because phone video has a
 variable frame rate. PyAV leaves frames as stored and reports frame.rotation; frames() turns them
@@ -438,12 +443,52 @@ def analyze(job_dir):
     return meta
 
 
+def undistortion(job, frame_wh):
+    """(us, vs, record) for a job whose frames are undistorted (job.json "undistort"): the remap of
+    lidar_scale.undistort_map from the calibration's K, D and distortion model to a pinhole image of the same size
+    (lidar_scale.pinhole_like), and frames/undistort.json {version, K, size, source {K, D, model, size},
+    calibration_sha256, covered}, where covered is the share of output pixels that the distorted frame fills. The
+    calibration's K is for its image_size (the frames' size when it gives none) and is scaled to the frames when the
+    aspect ratios agree, as the lidar stage does. SystemExit without a usable calibration."""
+    from harpor.stage_a import lidar_scale
+    from harpor.webapp import rosbag
+
+    cal = job.get("calibration") or {}
+    if steps.source(job).get("kind") != "rosbag" or cal.get("K") is None:
+        raise SystemExit("undistort needs a rosbag job with a calibration that gives K, D and distortion_model")
+    try:
+        model, D = lidar_scale.distortion(cal.get("D") or [], cal.get("distortion_model"))
+    except ValueError as e:
+        raise SystemExit(f"the calibration: {e}") from None
+    if model is None:
+        raise SystemExit("undistort needs a distortion_model and D in the calibration; these frames have none")
+    size = tuple(cal.get("image_size") or frame_wh)
+    K = np.asarray(cal["K"], float)
+    if size != tuple(frame_wh):
+        sx, sy = frame_wh[0] / size[0], frame_wh[1] / size[1]
+        if abs(sx / sy - 1) > rosbag.ASPECT_TOL:
+            raise SystemExit(f"the calibration's K is for {size[0]}x{size[1]} images but the frames are "
+                             f"{frame_wh[0]}x{frame_wh[1]}")
+        K = rosbag.rescale(K, sx, sy)
+    K_out = lidar_scale.pinhole_like(K, frame_wh)
+    us, vs = lidar_scale.undistort_map(K, D, model, frame_wh, K_out, frame_wh)
+    rec = {"version": steps.UNDISTORT_VERSION, "K": np.round(K_out, 6).tolist(), "size": list(frame_wh),
+           "source": {"K": np.round(K, 6).tolist(), "D": [float(d) for d in D], "model": model, "size": list(frame_wh)},
+           "calibration_sha256": cal.get("sha256"), "covered": round(float(np.isfinite(us).mean()), 4)}
+    return us, vs, rec
+
+
 def extract(job_dir):
     from PIL import Image
+
+    from harpor.stage_a.lidar_scale import remap
 
     job_dir = Path(job_dir)
     job, video = load_job(job_dir)
     _, read = source(job, video)
+    und = job_dir / "frames" / "undistort.json"
+    und.unlink(missing_ok=True)  # written again below for a job that undistorts
+    maps = None
     meta = json.loads((job_dir / "frames" / "meta.json").read_text())
     picks = {}
     if job.get("mode") == "manual":
@@ -464,6 +509,13 @@ def extract(job_dir):
     print("PROGRESS 0", flush=True)
     done = 0
     for i, _, rgb in read(meta["video"], keep=set(pool)):
+        if steps.undistort(job):
+            if maps is None:
+                maps = undistortion(job, (rgb.shape[1], rgb.shape[0]))
+            elif maps[0].shape != rgb.shape[:2]:
+                raise SystemExit(f"frame {i} is {rgb.shape[1]}x{rgb.shape[0]}, not "
+                                 f"{maps[0].shape[1]}x{maps[0].shape[0]} as the frames before it")
+            rgb = remap(rgb, maps[0], maps[1])
         tmp = out / f".tmp_{names[str(i)]}.png"
         Image.fromarray(rgb).save(tmp, "PNG", compress_level=1)
         os.replace(tmp, out / f"{names[str(i)]}.png")
@@ -472,6 +524,10 @@ def extract(job_dir):
     missing = [nm for nm in names.values() if not (out / f"{nm}.png").exists()]
     if missing:
         raise SystemExit(f"the input ended before frames {missing}")
+    if maps is not None:
+        write_json(und, maps[2], indent=1)
+        print(f"undistorted with the calibration's {maps[2]['source']['model']} model: pinhole f "
+              f"{maps[2]['K'][0][0]:.1f} px, {100 * maps[2]['covered']:.1f}% of each frame covered")
     write_json(job_dir / "frames" / "pool.json", {"pool": pool, "names": names, "picks": picks}, indent=1)
     moved = {p: s for p, s in picks.items() if int(p) != s}
     print(f"{len(pool)} frames -> {out}" + (f"; picks snapped {moved}" if moved else ""))

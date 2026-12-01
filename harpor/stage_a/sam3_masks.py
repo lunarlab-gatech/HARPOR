@@ -71,23 +71,31 @@ class Segmenter:
         Meta's code always appends (transformers issue #49592). One padding box (label -10) runs the
         encoder and appends the CLS token while the box itself stays masked out.
         """
+        return self.each(image, [prompt], threshold, mask_threshold)[prompt]
+
+    def each(self, image, prompts, threshold=0.5, mask_threshold=0.5):
+        """{prompt: what __call__ gives for it} of every prompt, with the photo encoded once for all of them
+        (harpor.stage_a.part_masks segments every part of a list in each photo)."""
         import torch
 
         H, W = image.shape[:2]
+        out = {}
         with torch.inference_mode():
             pixels = self.processor(images=image, return_tensors="pt")["pixel_values"].to(self.device)
             vision = self.model.get_vision_features(pixel_values=pixels)
-            text = self.processor(text=prompt, return_tensors="pt").to(self.device)
-            boxes = {"input_boxes": torch.tensor([[[0.5, 0.5, 1.0, 1.0]]], device=self.device),
-                     "input_boxes_labels": torch.full((1, 1), -10, dtype=torch.long, device=self.device)}
-            o = self.model(vision_embeds=vision, input_ids=text["input_ids"],
-                           attention_mask=text["attention_mask"], **boxes)
-            r = self.processor.post_process_instance_segmentation(
-                o, threshold=threshold, mask_threshold=mask_threshold, target_sizes=[(H, W)])[0]
-        scores = r["scores"].float().cpu().numpy()
-        order = np.argsort(-scores, kind="stable")
-        masks = r["masks"].bool().cpu().numpy() if len(scores) else np.zeros((0, H, W), bool)
-        return scores[order], r["boxes"].float().cpu().numpy()[order].reshape(-1, 4), masks[order]
+            for prompt in prompts:
+                text = self.processor(text=prompt, return_tensors="pt").to(self.device)
+                boxes = {"input_boxes": torch.tensor([[[0.5, 0.5, 1.0, 1.0]]], device=self.device),
+                         "input_boxes_labels": torch.full((1, 1), -10, dtype=torch.long, device=self.device)}
+                o = self.model(vision_embeds=vision, input_ids=text["input_ids"],
+                               attention_mask=text["attention_mask"], **boxes)
+                r = self.processor.post_process_instance_segmentation(
+                    o, threshold=threshold, mask_threshold=mask_threshold, target_sizes=[(H, W)])[0]
+                scores = r["scores"].float().cpu().numpy()
+                order = np.argsort(-scores, kind="stable")
+                masks = r["masks"].bool().cpu().numpy() if len(scores) else np.zeros((0, H, W), bool)
+                out[prompt] = (scores[order], r["boxes"].float().cpu().numpy()[order].reshape(-1, 4), masks[order])
+        return out
 
     def peak_gib(self):
         import torch

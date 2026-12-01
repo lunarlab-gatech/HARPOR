@@ -1,17 +1,20 @@
 """Agent stage of a web-app job: GPT-6.2-Astra, Claude Opus 5.5 or Claude Fable 5.2 refines the Stage A mesh
-(README.md note 5).
+(README.md note 5), or gives the parts of an articulated job their joints (note 10).
 
 Runs in envs/sam3d from the repo root, with apptainer on the PATH:
 
     python -m harpor.webapp.agent_step --job J --sif harpor-agent.sif --key-file F [--agent astra|opus|fable]
+        [--lidar-geometry off|inspect|sculpt] [--effort E]
 
 It prepares a fresh session in J/agent/s from J/run, runs it with controller.run_container_session and
 writes a copy of J/agent/s/result.json, without the key, to J/agent/result.json. The session is a
-refinement of posed.glb (900 s for the build round) with every view of cameras.json. --agent astra (the default) runs GPT-6.2-Astra through the Codex
-CLI in Apptainer, and F holds OPENAI_API_KEY; --agent opus runs Claude Opus 5.5 through
+refinement of posed.glb (BUDGET_S for the build round) or, for an articulated job (job.json "articulated": true) whose
+parts stage made run/parts.glb, an articulation of parts.glb with run/parts.json as input/parts.json
+(ARTICULATED_BUDGET_S). Both use every view of cameras.json. --agent astra (the default) runs GPT-6.2-Astra through
+the Codex CLI in Apptainer, and F holds OPENAI_API_KEY; --agent opus runs Claude Opus 5.5 through
 harpor.agent.claude_agent at xhigh effort, and --agent fable runs Claude Fable 5.2 through it at high
-effort (EFFORT; envs/sam3d needs anthropic==1.15.0), and F holds ANTHROPIC_API_KEY. The web app writes
-F to /dev/shm for this stage only.
+effort (EFFORT; --effort, the job's effort, replaces it; envs/sam3d needs anthropic==1.15.0), and F holds
+ANTHROPIC_API_KEY. The web app writes F to /dev/shm for this stage only.
 
 The Codex agent can read the key (from /proc), so its finish text or its commands may hold it. Every
 string of the result has each key of F (controller.read_keys) replaced by "[redacted API key]" before
@@ -22,7 +25,10 @@ replaced again after that cleaning: a key split by a control character that it d
 then. The helpers already store the agent's text that way.
 
 The session runs in rounds (controller.run_rounds): the host checks each round's candidate against the original
-(harpor.agent.validate), and a failed check feeds a repair round. The session's evidence, root/control/evidence.json (harpor.agent.evidence), holds the
+(harpor.agent.validate), and a failed check feeds a repair round. An articulation's check also sweeps each hinge and
+slide for clearance and runs it in MuJoCo, the python of envs/mujoco that HARPOR_MUJOCO names (steps.command exports
+it), and the judge (harpor.agent.physics_review) has the job's model look at MuJoCo frames of the candidate. Without
+that python every articulation round would be sim_unavailable, so the step stops before the session runs. The session's evidence, root/control/evidence.json (harpor.agent.evidence), holds the
 agent's reason and limitations, so it goes to J/agent/evidence.json, which the web app serves, only scrubbed as the
 result is, and as
 strict JSON (finite: browsers' JSON.parse takes no NaN or Infinity). It is written
@@ -45,6 +51,8 @@ J/agent/result.json.
 import argparse
 import json
 import math
+import os
+import shlex
 import shutil
 import signal
 from pathlib import Path
@@ -60,7 +68,10 @@ AGENTS = {"astra": "codex", "opus": "claude", "fable": "claude"}  # the web app'
 # Anthropic's advice for Fable 5.2: its xhigh turns run longer and use many more tokens, for uneven gains.
 EFFORT = {"opus": "xhigh", "fable": "high"}
 MODEL = {a: MODELS[a] for a, c in AGENTS.items() if c == "claude"}  # the claude agent's model (Codex has its own)
-BUDGET_S = 900.0  # the build round's, = controller.BUDGET_S; a repair has controller.REPAIR_BUDGET_S
+BUDGET_S = 900.0  # a refinement's build round, = controller.BUDGET_S; a repair has controller.ROUND_BUDGET_S
+# An articulation's build round. Both office chair runs of 2026-11-10 and 11 needed more than 900 s (1,031 and 1,152
+# counted seconds); the owner chose 1,500 s on 2026-11-25.
+ARTICULATED_BUDGET_S = 1500.0
 
 
 def scrub(x, key):
@@ -98,26 +109,58 @@ def publish_evidence(root, out, keys):
         write_json(out, finite(scrub(ev, keys)))
 
 
+def check_mujoco():
+    """SystemExit unless HARPOR_MUJOCO (split like a shell) names a python that exists (see the module docstring)."""
+    value = os.environ.get("HARPOR_MUJOCO", "")
+    try:
+        python = shlex.split(value)
+    except ValueError:
+        python = []
+    if not python or shutil.which(python[0]) is None:
+        raise SystemExit(f"HARPOR_MUJOCO is {value!r}, not the python of envs/mujoco: the host checks this "
+                         "articulation's joints with MuJoCo there. Make it with setup/mujoco.sh")
+
+
+def mode(job_dir, job):
+    """articulation for an articulated job whose parts stage made run/parts.glb, else refinement."""
+    return "articulation" if steps.articulated(job) and (Path(job_dir) / "run" / "parts.glb").is_file() \
+        else "refinement"
+
+
 def print_rounds(r):
-    """Print the rounds of a result r in rounds and the stored candidate that it delivered."""
+    """Print the rounds of a result r in rounds, an articulation's requirement outcomes and judge, and the stored
+    candidate that it delivered."""
     for x in r["rounds"]:
         c = x["candidate"] or {}
-        got = f"{x['outcome']}, scope {x['scope']}"
+        got = f"{x['outcome']}, scope {x['scope']}" if x["outcome"] else "no check (a planning round)"
         if isinstance(c.get("version"), int):
             got += f", candidate v{c['version']:02d} ({c['verdict']})"
         found = list(dict.fromkeys(f["code"] for f in x["findings"]))
         print(f"  round {x['round']} {x['kind']}: {got}" + (f"; findings: {', '.join(found)}" if found else ""))
+    if r.get("mode") == "articulation":
+        n = r.get("requirements") or {}
+        print("  requirements: " + ", ".join(f"{n.get(k, 0)} {k}" for k in ("pass", "fail", "inconclusive", "unassessed")))
+        for x in r.get("reduced") or []:  # met with less than the part list's range (validate.reduced)
+            print(f"  {x['requirement']} {printable(x['link'])}: reduced, {x['span']:.3g} of the {x['target']:.3g} rad "
+                  f"that the part list estimated ({x['share']:.0%})")
+        j = r.get("judge") or {}
+        if j:
+            print(f"  judge: {j.get('outcome')}: {printable(j.get('reason'))}")
     c = r.get("candidate")
     print(f"  delivered candidate v{c['version']:02d} of round {c['round']}: {c['why']}" if c else
           "  delivered no stored candidate")
 
 
-def source(prompt, n, kind):
-    """The manifest's source line. kind: the job's input (steps.source)."""
+def source(prompt, n, kind, parts=False, split=True):
+    """The manifest's source line. kind: the job's input (steps.source). parts: the job has a part list
+    (input/parts.json); split: SAM 3 part masks split the mesh into those parts, else the mesh is one part object
+    and the agent cuts the parts (steps.split)."""
     from harpor.webapp.jobs import INPUTS
 
     return (f"MV-SAM3D from {n} frames from {INPUTS[kind]} of the {prompt}, with Depth Anything 3 cameras; "
-            f"pose (scale, shift, small rotation) fitted to the {n} SAM 3 masks")
+            f"pose (scale, shift, small rotation) fitted to the {n} SAM 3 masks"
+            + ("" if not parts else "; split into parts by SAM 3 part masks (input/parts.json)" if split else
+               "; not split: one part object, and input/parts.json lists the parts to cut out of it"))
 
 
 def _same(a, b):
@@ -169,8 +212,8 @@ def geometry_request(J, job, requested):
     return {**req, "index": str(run_index)}
 
 
-def run(job_dir, sif, key_file, agent="astra", lidar_mode=None):
-    from harpor.agent import controller
+def run(job_dir, sif, key_file, agent="astra", lidar_mode=None, effort=None):
+    from harpor.agent import controller, physics_review
     from harpor.stage_a import mvsam3d
 
     J = Path(job_dir)
@@ -185,19 +228,32 @@ def run(job_dir, sif, key_file, agent="astra", lidar_mode=None):
         shutil.rmtree(root)
     out.unlink(missing_ok=True)
     evidence.unlink(missing_ok=True)
+    kind = mode(J, job)
+    original, parts, budget = J / "run" / "posed.glb", None, BUDGET_S
+    if kind == "articulation":
+        original, parts, budget = J / "run" / "parts.glb", J / "run" / "parts.json", ARTICULATED_BUDGET_S
+        if not parts.is_file():
+            raise SystemExit(f"no {parts}; the parts stage did not finish")
+        check_mujoco()
     views = mvsam3d.session_views(J / "run")
-    mode = lidar_mode or job.get("lidar_geometry") or lidar_geometry.DEFAULT_MODE
-    if mode not in lidar_geometry.MODES:
-        raise SystemExit(f"--lidar-geometry is {', '.join(lidar_geometry.MODES)}, not {mode!r}")
-    request = geometry_request(J, job, mode)
-    controller.prepare_session(root, None, views, source=source(job["prompt"], len(views), steps.source(job)["kind"]),
-                               metric=True, original=J / "run" / "posed.glb", agent=AGENTS[agent],
-                               effort=EFFORT.get(agent), model=MODEL.get(agent), rounds=True, lidar=request)
+    geometry = lidar_mode or job.get("lidar_geometry") or lidar_geometry.DEFAULT_MODE
+    if geometry not in lidar_geometry.MODES:
+        raise SystemExit(f"--lidar-geometry is {', '.join(lidar_geometry.MODES)}, not {geometry!r}")
+    request = geometry_request(J, job, geometry)
+    effort = (effort or EFFORT.get(agent)) if agent != "astra" else None
+    controller.prepare_session(root, None, views,
+                               source=source(job["prompt"], len(views), steps.source(job)["kind"], parts is not None,
+                                             steps.split(job)),
+                               metric=True, original=original, agent=AGENTS[agent], effort=effort,
+                               model=MODEL.get(agent), rounds=True, lidar=request, mode=kind, parts=parts,
+                               budget_s=budget)
+    if kind == "articulation":  # the judge: MuJoCo frames of each candidate, judged by the job's model
+        physics_review.prepare(root, J, key_file, agent, effort if agent != "astra" else "xhigh")
     lid = lidar_geometry.manifest(root / "control") or {}
-    print(f"LiDAR geometry: requested {mode}, effective {lid.get('mode', {}).get('effective')}"
-          + (f" ({lid['reason']})" if lid.get("reason") else ""), flush=True)
+    print(f"session: {kind}, build budget {budget:.0f} s; LiDAR geometry: requested {geometry}, effective "
+          f"{lid.get('mode', {}).get('effective')}" + (f" ({lid['reason']})" if lid.get("reason") else ""), flush=True)
     try:
-        controller.run_container_session(root, sif, key_file, budget_s=BUDGET_S)
+        controller.run_container_session(root, sif, key_file, budget_s=budget)
     finally:
         publish_evidence(root, evidence, keys)
     r = finite(scrub(json.loads((root / "result.json").read_text()), keys))
@@ -208,6 +264,11 @@ def run(job_dir, sif, key_file, agent="astra", lidar_mode=None):
         print(f"  model: {r['model']}" + (f", effort {r['effort']}" if r.get("effort") else ""))
     if r.get("tokens"):
         print(f"  {r.get('turns')} turns, tokens {r['tokens']}, about ${r.get('cost_usd') or 0:.2f}")
+    if kind == "articulation":
+        c = r.get("counts") or {}
+        print(f"  articulation: {r.get('joints_delivered')} joints delivered, {c.get('joints', 0)} set_joint changes, "
+              f"{c.get('parts_added', 0)} parts added, {c.get('faces_moved', 0)} face moves, "
+              f"{c.get('articulation_reviews', 0)} articulation reviews, {r.get('simulations', 0)} simulations")
     if r.get("rounds"):
         print_rounds(r)
     print(f"  reason: {scrub(printable(r.get('reason')), keys)}")
@@ -231,11 +292,15 @@ def main(argv=None):
     ap.add_argument("--agent", choices=sorted(AGENTS), default="astra")
     ap.add_argument("--lidar-geometry", choices=lidar_geometry.MODES, default=None,
                     help=f"LiDAR geometry mode; default job.json lidar_geometry, else {lidar_geometry.DEFAULT_MODE}")
+    ap.add_argument("--effort", choices=steps.EFFORTS, default=None,
+                    help="the Claude agent's effort (default EFFORT); a Codex session runs at xhigh")
     a = ap.parse_args(argv)
+    if a.effort and a.agent == "astra" and a.effort != "xhigh":
+        raise SystemExit("astra's Codex session runs at xhigh; leave --effort out or give xhigh")
     from harpor.agent import tools
 
     signal.signal(signal.SIGTERM, tools._on_sigterm)  # the helpers' own stop path; see the module docstring
-    run(a.job, a.sif, a.key_file, a.agent, a.lidar_geometry)
+    run(a.job, a.sif, a.key_file, a.agent, a.lidar_geometry, a.effort)
 
 
 if __name__ == "__main__":

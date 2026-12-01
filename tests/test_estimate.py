@@ -68,10 +68,10 @@ def stub(monkeypatch, *answers):
             raise a
         return a
 
-    monkeypatch.setattr(vlm, "ask_claude", lambda key, prompt, image, client=None, model=tools.CLAUDE_MODEL:
-                        answer(api="claude", key=key, prompt=prompt, image=image, model=model))
-    monkeypatch.setattr(vlm, "ask_astra", lambda key, prompt, image:
-                        answer(api="astra", key=key, prompt=prompt, image=image))
+    monkeypatch.setattr(vlm, "ask_claude", lambda key, prompt, image, client=None, model=tools.CLAUDE_MODEL, effort=None,
+                        images=(): answer(api="claude", key=key, prompt=prompt, image=image, model=model, effort=effort))
+    monkeypatch.setattr(vlm, "ask_astra", lambda key, prompt, image, effort=None, images=():
+                        answer(api="astra", key=key, prompt=prompt, image=image, effort=effort))
     return calls
 
 
@@ -157,8 +157,9 @@ def test_run_adds_the_friction_to_vomps_summary(tmp_path, monkeypatch, capsys, a
     assert s["friction"] == 0.5 and s["rigid_body"] == VOMP["rigid_body"]
     e = s["estimate"]
     assert {k: e[k] for k in E.FIELDS} == GOOD
-    assert set(e) == {*E.FIELDS, "agent", "model", "attempts", "seconds", "views"}
+    assert set(e) == {*E.FIELDS, "agent", "model", "effort", "attempts", "seconds", "views"}
     assert (e["agent"], e["model"], e["attempts"], e["views"]) == (agent, model, 1, [0, 1, 3, 5])
+    assert e["effort"] == "high"  # vlm.EFFORT without the job's effort
     assert isinstance(e["seconds"], float) and e["seconds"] >= 0
     [c] = calls
     assert c["api"] == api and c["key"] == (OKEY if agent == "astra" else KEY)
@@ -283,3 +284,14 @@ def test_main_takes_job_key_file_and_agent(tmp_path, monkeypatch):
     assert summary(J)["estimate"]["agent"] == "fable"
     with pytest.raises(SystemExit):
         S.main(["--job", str(J), "--key-file", str(J / "key.env"), "--agent", "none"])
+
+
+def test_the_jobs_effort_reaches_the_model(tmp_path, monkeypatch):
+    """--effort (the job's effort, steps.effort) goes to the model's request and into the record; max becomes xhigh
+    in astra's record, the Responses API's highest (vlm.openai_effort)."""
+    for agent, given in (("fable", "xhigh"), ("astra", "max")):
+        J = job_folder(tmp_path / agent)
+        calls = stub(monkeypatch, text())
+        s = S.run(J, J / "key.env", agent, given)
+        assert calls[0]["effort"] == given
+        assert s["estimate"]["effort"] == ("xhigh" if agent == "astra" else given)

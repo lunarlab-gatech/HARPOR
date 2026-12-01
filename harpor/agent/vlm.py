@@ -1,9 +1,15 @@
 """One request with one image to the job's VLM, and the parse of its JSON answer (README.md note 5).
 
-harpor.webapp.estimate_step calls them for the friction of the final mesh. Opus is Claude Opus 5.5 and Fable is Claude Fable 5.2, both
-through the anthropic SDK (beta messages with the server-side refusal fallback, as claude_agent; effort high;
-both always think and take no temperature). Astra is GPT-6.2-Astra through the OpenAI Responses API, called with
-urllib (no openai SDK is installed). parse() takes the first JSON object of an answer.
+harpor.webapp.estimate_step calls them for the friction of the final mesh, harpor.parts.propose for the part list of an
+articulated object and harpor.agent.physics_review for the judge's verdict. Opus is Claude Opus 5.5 and Fable is Claude
+Fable 5.2, both through the anthropic SDK (streamed beta messages with the server-side refusal fallback, as
+claude_agent; the caller's effort, by default high; both always think and take no temperature). The thinking and the
+answer share CLAUDE_MAX_TOKENS: at a high effort the judge of an object with many joints thinks for long, and an answer
+cut off at the limit is no answer. The stream keeps the connection busy while the model thinks (summarized thinking),
+so a long answer meets no HTTP timeout. Astra is GPT-6.2-Astra through the OpenAI Responses API, called with urllib (no
+openai SDK is installed). Its reasoning and answer share MAX_TOKENS, as many as Claude's, and its one request is not
+streamed: the answer comes only at the end, so the request waits up to ASTRA_TIMEOUT_S (at xhigh a judge reasons for
+minutes). parse() takes the first JSON object of an answer.
 
 The API key comes from the key file (the line of the agent's provider) into memory only. It is never printed or
 stored: the caller passes each answer through agent_step.scrub with every key of the file, with its JSON escapes
@@ -21,10 +27,13 @@ from harpor.webapp.steps import KEY_VAR
 
 OPENAI_URL = "https://api.openai.com/v1/responses"
 OPUS_BETAS = [FALLBACK_BETA]
-EFFORT = "high"
-MAX_TOKENS = 16000
+EFFORT = "high"  # the default effort of one request; a job's "effort" replaces it (steps.effort)
+MAX_TOKENS = 64000  # Astra's reasoning and answer (one request, not streamed), as many as CLAUDE_MAX_TOKENS
+CLAUDE_MAX_TOKENS = 64000  # Claude's thinking and answer (streamed; Fable 5.2 and Opus 5.5 take up to 128,000)
+STREAM_TRIES = 2  # a stream that breaks off after it opened is asked again once; the SDK retries the opening itself
 IMAGE_SIDE = 1024
-TIMEOUT_S = 300
+TIMEOUT_S = 300  # of one read of Claude's stream
+ASTRA_TIMEOUT_S = 1200  # of Astra's request, whose answer comes only when its reasoning ends
 
 
 ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|.)", re.S)  # one JSON escape; an escaped backslash is one too
@@ -76,45 +85,67 @@ def jpeg(path, max_side=IMAGE_SIDE):
     return buf.getvalue()
 
 
-def ask_claude(key, prompt, image, client=None, model=CLAUDE_MODEL):
-    """The answer text of model, Claude Opus 5.5 by default or Claude Fable 5.2. client: an
-    anthropic.Anthropic or a stand-in (tests)."""
+def ask_claude(key, prompt, image, client=None, model=CLAUDE_MODEL, effort=EFFORT, images=()):
+    """The answer text of model, Claude Opus 5.5 by default or Claude Fable 5.2, at effort, streamed with
+    CLAUDE_MAX_TOKENS for the thinking and the answer. image: JPEG bytes; images: more JPEG bytes, sent after it.
+    client: an anthropic.Anthropic or a stand-in (tests). A stream that breaks off after it opened is asked again, at
+    most STREAM_TRIES times in all. SystemExit when the request fails, the model declines or the answer stops at the
+    limit."""
     import anthropic
+    import httpx2
 
     client = client or anthropic.Anthropic(api_key=key, max_retries=2, timeout=TIMEOUT_S)
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                            "data": base64.standard_b64encode(image).decode("ascii")}},
-               {"type": "text", "text": prompt}]
-    try:
-        msg = client.beta.messages.create(model=model, max_tokens=MAX_TOKENS, output_config={"effort": EFFORT},
-                                          betas=OPUS_BETAS, fallbacks="default",
-                                          messages=[{"role": "user", "content": content}])
-    except anthropic.AuthenticationError:
-        raise SystemExit("the Anthropic key was rejected") from None
-    except (anthropic.PermissionDeniedError, anthropic.NotFoundError):
-        raise SystemExit(f"this key cannot use {model}") from None
-    except anthropic.APIStatusError as e:
-        raise SystemExit(f"the Anthropic API answered HTTP {e.status_code}") from None
-    except anthropic.APIConnectionError:
-        raise SystemExit("could not reach the Anthropic API") from None
+                                            "data": base64.standard_b64encode(im).decode("ascii")}}
+               for im in (image, *images)] + [{"type": "text", "text": prompt}]
+    params = {"model": model, "max_tokens": CLAUDE_MAX_TOKENS, "output_config": {"effort": effort or EFFORT},
+              "thinking": {"type": "adaptive", "display": "summarized"}, "betas": OPUS_BETAS, "fallbacks": "default",
+              "messages": [{"role": "user", "content": content}]}
+    for _ in range(STREAM_TRIES):
+        opened = False
+        try:
+            with client.beta.messages.stream(**params) as stream:
+                opened = True
+                msg = stream.get_final_message()
+            if msg.stop_reason is not None:
+                break
+        except anthropic.AuthenticationError:
+            raise SystemExit("the Anthropic key was rejected") from None
+        except (anthropic.PermissionDeniedError, anthropic.NotFoundError):
+            raise SystemExit(f"this key cannot use {model}") from None
+        except anthropic.APIStatusError as e:
+            if not opened:
+                raise SystemExit(f"the Anthropic API answered HTTP {e.status_code}") from None
+        except (anthropic.APIConnectionError, httpx2.TransportError):
+            if not opened:
+                raise SystemExit("could not reach the Anthropic API") from None
+    else:
+        raise SystemExit(f"the answer of {model} broke off {STREAM_TRIES} times")
     if msg.stop_reason == "refusal":
         raise SystemExit(f"{model} declined to answer")
+    if msg.stop_reason == "max_tokens":
+        raise SystemExit(f"the answer of {model} stopped at the limit of {CLAUDE_MAX_TOKENS} tokens")
     return "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
 
 
-def ask_astra(key, prompt, image):
-    """GPT-6.2-Astra's answer text, from POST /v1/responses with the photo as a data URL."""
+def openai_effort(effort):
+    """The Responses API's reasoning effort for a Claude-style effort: max becomes xhigh, the highest it takes."""
+    return "xhigh" if effort == "max" else (effort or EFFORT)
+
+
+def ask_astra(key, prompt, image, effort=EFFORT, images=()):
+    """GPT-6.2-Astra's answer text at effort (openai_effort), from POST /v1/responses with the photos as data URLs."""
     import urllib.error
     import urllib.request
 
-    url = "data:image/jpeg;base64," + base64.standard_b64encode(image).decode("ascii")
-    body = {"model": CODEX_MODEL, "reasoning": {"effort": EFFORT}, "max_output_tokens": MAX_TOKENS,
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt},
-                                                   {"type": "input_image", "image_url": url, "detail": "high"}]}]}
+    pics = [{"type": "input_image", "image_url": "data:image/jpeg;base64," + base64.standard_b64encode(im).decode("ascii"),
+             "detail": "high"} for im in (image, *images)]
+    body = {"model": CODEX_MODEL, "reasoning": {"effort": openai_effort(effort)}, "max_output_tokens": MAX_TOKENS,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}, *pics]}]}
     req = urllib.request.Request(OPENAI_URL, data=json.dumps(body).encode(), method="POST",
                                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+        with urllib.request.urlopen(req, timeout=ASTRA_TIMEOUT_S) as r:
             data = json.loads(r.read())
     except urllib.error.HTTPError as e:  # its body can quote part of the key, so only the code is kept
         raise SystemExit(f"the OpenAI API answered HTTP {e.code}") from None

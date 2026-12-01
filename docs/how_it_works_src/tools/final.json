@@ -1,0 +1,34 @@
+{
+ "out": "/Users/andrewli/lunar_lab_research/HARPOR/docs/HARPOR_how_it_works.pdf",
+ "chapters": [
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/tools/final_01.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/02_install.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/03_frames.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/04_inputs.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/05_stage_a.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/06_lidar_scale.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/07_agent.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/08_helpers.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/09_host_checks.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/10_articulation.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/11_physics.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/12_webapp.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/chapters/13_ui.md"
+ ],
+ "appendices": [
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/appendices/app_a_files.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/appendices/app_b_env.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/appendices/app_c_commands.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/appendices/app_d_constants.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/appendices/app_e_glossary.md",
+  "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/appendices/app_f_readme.md"
+ ],
+ "title": {
+  "subtitle": "How the pipeline works, from a capture to simulation models",
+  "meta": [
+   "A detailed technical description of the code, written from the working tree of the HARPOR repository on 1 December 2026 (main at `6348cb0`, with uncommitted changes).",
+   "The code is the source of truth. Appendix F lists the places where the README differs from the code."
+  ],
+  "image": "/Users/andrewli/lunar_lab_research/HARPOR/docs/how_it_works_src/tools/pipeline.png"
+ }
+}

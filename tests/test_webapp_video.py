@@ -459,3 +459,47 @@ def test_probe_finds_hlg(tmp_path):
     path = write_video(tmp_path / "hlg.mp4", options={
         "color_trc": "arib-std-b67", "x264-params": "transfer=arib-std-b67:colorprim=bt2020:colormatrix=bt2020nc"})
     assert V.probe(path)["hdr"] == "HLG"
+
+
+def test_rosbag_extract_undistorts_with_the_calibration(tmp_path, capsys):
+    """job.json "undistort": the pool frames are the raw frames remapped to a pinhole camera, with
+    frames/undistort.json; a job without a usable calibration fails, and steps.done goes stale with another one."""
+    pytest.importorskip("rosbags")
+    from harpor.stage_a import lidar_scale
+    from harpor.webapp import steps
+
+    bag = write_bag(tmp_path / "b.bag", topics=("/cam/image_raw",))
+    K = [[70.0, 0.0, 79.5], [0.0, 70.0, 47.5], [0.0, 0.0, 1.0]]
+    from harpor.webapp.rosbag import rescale
+
+    cal = {"name": "c.yaml", "sha256": "abc", "D": [0.05, -0.01, 0.0, 0.0], "distortion_model": "equidistant",
+           "image_size": [W * 2, H * 2], "K": rescale(np.asarray(K), 2, 2).tolist()}  # scaled to these frames
+    j = job(tmp_path, bag, source={"kind": "rosbag", "topic": "/cam/image_raw"}, undistort=True, calibration=cal)
+    V.main(["analyze", "--job", str(j)])
+    V.main(["extract", "--job", str(j)])
+    assert "undistorted with the calibration's equidistant model" in capsys.readouterr().out
+    rec = json.loads((j / "frames" / "undistort.json").read_text())
+    assert rec["version"] == steps.UNDISTORT_VERSION and rec["size"] == [W, H] and rec["calibration_sha256"] == "abc"
+    assert rec["K"] == [[70.0, 0.0, 79.5], [0.0, 70.0, 47.5], [0.0, 0.0, 1.0]] and rec["source"]["model"] == "equidistant"
+    assert np.allclose(rec["source"]["K"], K) and 0.5 < rec["covered"] <= 1
+    pool = json.loads((j / "frames" / "pool.json").read_text())
+    i = pool["pool"][0]
+    us, vs = lidar_scale.undistort_map(K, cal["D"], "equidistant", (W, H), rec["K"], (W, H))
+    got = np.asarray(Image.open(j / "scene" / "images" / f"f{i:05d}.png"))
+    raw = [rgb for k, _, rgb in __import__("harpor.webapp.rosbag", fromlist=["frames"]).frames(bag, "/cam/image_raw")
+           if k == i][0]
+    assert np.array_equal(got, lidar_scale.remap(raw, us, vs)) and not np.array_equal(got, raw)
+    spec = json.loads((j / "job.json").read_text())
+    assert steps.done("extract", j)
+    (j / "job.json").write_text(json.dumps({**spec, "calibration": {**cal, "sha256": "new"}}))
+    assert not steps.done("extract", j)  # undistorted with another calibration
+    (j / "job.json").write_text(json.dumps({**spec, "calibration": None}))
+    with pytest.raises(SystemExit, match="undistort needs a rosbag job with a calibration"):
+        V.extract(j)
+    assert not (j / "frames" / "undistort.json").exists()
+    (j / "job.json").write_text(json.dumps({**spec, "calibration": {**cal, "distortion_model": None, "D": []}}))
+    with pytest.raises(SystemExit, match="needs a distortion_model and D"):
+        V.extract(j)
+    (j / "job.json").write_text(json.dumps({**spec, "undistort": False}))
+    V.extract(j)  # raw frames again, and no record
+    assert not (j / "frames" / "undistort.json").exists() and steps.done("extract", j)

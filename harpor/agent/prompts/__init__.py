@@ -1,18 +1,26 @@
-"""The agent prompt, with the path edits in CHANGES applied. README.md note 5 ("The prompt's source and edits") gives
-its source, license and reasons."""
+"""The agent prompts, with the path edits in CHANGES applied. README.md note 5 ("The prompt's source and edits") gives
+the refinement prompt's source, license and reasons, and note 10 the articulation prompts'."""
 
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FILE = "refinement_prompt.md"
+FILES = {"refinement": "refinement_prompt.md", "articulation": "articulation_prompt.md"}
+FILE = FILES["refinement"]
 WORK = ("The Codex CLI runs in the work folder itself, mounted at /work, so the paper's work/ prefix "
         "would point to /work/work.")
-BUDGET = ("HARPOR gives a build round 900 s (controller.BUDGET_S), not the paper's 600 s. The deadline in "
-          "run_budget.json stays the authority, also for a repair with its own budget.")
-CHANGES = [
-    ("Read work/run_budget.json at launch.", "Read /work/run_budget.json at launch.", WORK),
-    ("The full ten-minute (600-second) work", "The full fifteen-minute (900-second) work", BUDGET),
-]
+BUDGET_NOTE = ("HARPOR gives a build round 900 s (controller.BUDGET_S), not the paper's 600 s. The deadline in "
+               "run_budget.json stays the authority, also for a repair with its own budget.")
+CHANGES = {
+    "refinement": [
+        ("Read work/run_budget.json at launch.", "Read /work/run_budget.json at launch.", WORK),
+        ("The full ten-minute (600-second) work", "The full fifteen-minute (900-second) work", BUDGET_NOTE),
+    ],
+    "articulation": [],
+}
+ROUNDS = {"repair": "repair_prompt.md", "replan": "replan_prompt.md"}  # an articulation's later rounds
+BUDGET = "The budget is 900 seconds"  # the articulation prompt's budget sentence, which load and a repair round set
+# The end of the repair template's first paragraph in the round right after a planning round, and only there.
+PLAN = " The planning round before this one wrote /work/plan.md from the same check: follow it."
 # Added to the first prompt of a session with rounds and to every round prompt (controller.prepare_session, run_rounds).
 GUIDANCE = """
 This session runs in rounds. After each build or repair the host checks the candidate against the
@@ -59,44 +67,73 @@ Do not sculpt a region of status conflict or observation, or for an alignment no
 coverage findings, not shape errors. A surface without returns can still get a photo-guided repair; it is inferred.
 When no region is a target, do not run lidar_sculpt.
 """
+# Added to an articulation's LiDAR part: the parts are separate objects, and a sculpt must not move a seam.
+LIDAR_PARTS = """
+In this articulation the LiDAR returns are scored with every part at rest (joint value 0). Sculpt only the surface of
+one part at a time, and review again after it: a cut seam between two parts must stay closed. Finish articulated, not
+complete.
+"""
 
 
-def lidar_text(mode):
-    """The prompt's LiDAR part for the session's effective mode (lidar_geometry.freeze): none without evidence."""
-    return {"inspect": LIDAR_INSPECT, "sculpt": LIDAR_SCULPT}.get(mode, "")
+def lidar_text(mode, session="refinement"):
+    """The prompt's LiDAR part for the session's effective mode (lidar_geometry.freeze): none without evidence. An
+    articulation (session) adds LIDAR_PARTS, and its verdict is articulated."""
+    text = {"inspect": LIDAR_INSPECT, "sculpt": LIDAR_SCULPT}.get(mode, "")
+    if text and session == "articulation":
+        text = text.replace("--verdict complete", "--verdict articulated") + LIDAR_PARTS
+    return text
 
 
-def original():
-    return (HERE / FILE).read_text(encoding="utf-8")
+def original(mode="refinement"):
+    return (HERE / FILES[mode]).read_text(encoding="utf-8")
 
 
-def load():
-    """The refinement prompt, with CHANGES applied."""
-    text = original()
-    for old, new, _ in CHANGES:
+def load(mode="refinement", budget_s=None):
+    """The prompt for mode 'refinement' or 'articulation', with CHANGES applied. budget_s: an articulation's build
+    budget, which replaces its budget sentence (BUDGET)."""
+    text = original(mode)
+    for old, new, _ in CHANGES[mode]:
         if text.count(old) != 1:
-            raise ValueError(f"{FILE}: {old!r} occurs {text.count(old)} times, expected once")
+            raise ValueError(f"{FILES[mode]}: {old!r} occurs {text.count(old)} times, expected once")
         text = text.replace(old, new)
+    if mode == "articulation" and budget_s is not None:
+        if text.count(BUDGET) != 1:
+            raise ValueError(f"{FILES[mode]}: {BUDGET!r} occurs {text.count(BUDGET)} times, expected once")
+        text = text.replace(BUDGET, f"The budget is {budget_s:.0f} seconds")
     return text
 
 
 def _best(best):
-    """The sentence on the best candidate so far: best is {glb, round, passed}, or None."""
+    """The sentence on the best candidate so far: best is {glb, round, passed}, with passing and required in an
+    articulation (controller.best_candidate), or None."""
     if not best:
         return "No round has handed off a valid candidate yet."
-    return (f"The best candidate so far is /work/{best['glb']}, from round {best['round']}; its check "
-            f"{'passed' if best['passed'] else 'did not pass'}. If a change makes the result worse, go back to it: "
-            "start an empty scene, import that GLB, pack the images and save the scene as /work/candidate.blend.")
+    state = (f"{best['passing']} of {best['required']} required requirements pass" if "passing" in best else
+             f"its check {'passed' if best['passed'] else 'did not pass'}")
+    return (f"The best candidate so far is /work/{best['glb']}, from round {best['round']}; {state}. If a change makes "
+            "the result worse, go back to it: start an empty scene, import that GLB, pack the images and save the scene "
+            "as /work/candidate.blend.")
 
 
-def round_prompt(budget_s, feedback, best, evidence, lidar=None):
-    """The prompt of a repair round, a round after the first (controller.run_rounds). Each round is a new agent with
-    no memory of the others, so the prompt carries the whole task: the refinement prompt and the host's feedback.
+def round_prompt(budget_s, feedback, best, evidence, lidar=None, *, kind="repair", planned=False, mode="refinement"):
+    """The prompt of a round after the first (controller.run_rounds). Each round is a new agent with no memory of the
+    others, so the prompt carries the whole task. A refinement's repair is the refinement prompt and the host's
+    feedback. An articulation's repair is the articulation prompt with its budget sentence (BUDGET) set to budget_s,
+    then repair_prompt.md; its replan (kind) is replan_prompt.md alone.
 
     feedback: harpor.agent.validate.feedback of the last build or repair; best: the best candidate so far in work/
-    (_best); evidence: the work/ path of the last check's report; lidar: the session's effective LiDAR mode (lidar_text).
+    (_best); evidence: the work/ path of the last check's report; lidar: the session's effective LiDAR mode
+    (lidar_text); planned: the round before this repair was a planning round, whose plan (PLAN) was made from the
+    same check.
     """
-    return (load() + lidar_text(lidar) + f"\nThis is a repair round with a {budget_s:.0f} second budget. The deadline in "
-            "run_budget.json takes precedence. Continue from candidate.blend. Inspect the host's check "
-            f"in {evidence}, fix the reported defects, then review and finish complete (or unchanged "
-            "if no repair is supported).\n" + _best(best) + "\nHost feedback:\n" + feedback)
+    if mode == "refinement":
+        return (load() + lidar_text(lidar) + f"\nThis is a repair round with a {budget_s:.0f} second budget. The deadline "
+                "in run_budget.json takes precedence. Continue from candidate.blend. Inspect the host's check "
+                f"in {evidence}, fix the reported defects, then review and finish complete (or unchanged "
+                "if no repair is supported).\n" + _best(best) + "\nHost feedback:\n" + feedback)
+    text = (HERE / ROUNDS[kind]).read_text(encoding="utf-8").format(
+        budget_s=budget_s, feedback=feedback.rstrip("\n"), best=_best(best), evidence=evidence,
+        plan=PLAN if planned else "")
+    if kind == "replan":
+        return text
+    return load("articulation", budget_s) + lidar_text(lidar, "articulation") + "\n" + text

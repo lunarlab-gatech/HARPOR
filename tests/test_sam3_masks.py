@@ -34,6 +34,19 @@ class FakeSegmenter:
                            m.nonzero()[0].max() + 1] for m in masks], float).reshape(-1, 4)
         return np.array([s for s, _ in inst], float), boxes, masks
 
+    def each(self, image, prompts, threshold=0.5, mask_threshold=0.5):
+        """Segmenter.each: one call per photo, with every prompt (part_masks)."""
+        name = next(n for n, im in self.images.items() if np.array_equal(im, image))
+        self.calls.append((name, list(prompts)))
+        out = {}
+        for prompt in prompts:
+            inst = sorted((sm for sm in self.found.get(name, {}).get(prompt, []) if sm[0] > threshold), key=lambda sm: -sm[0])
+            masks = np.array([m for _, m in inst], bool).reshape(-1, *image.shape[:2])
+            boxes = np.array([[m.nonzero()[1].min(), m.nonzero()[0].min(), m.nonzero()[1].max() + 1,
+                               m.nonzero()[0].max() + 1] for m in masks], float).reshape(-1, 4)
+            out[prompt] = (np.array([s for s, _ in inst], float), boxes, masks)
+        return out
+
     def peak_gib(self):
         return None
 

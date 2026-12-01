@@ -22,6 +22,15 @@ and it exits with code 3:
   - With --review, the job stops after select, and also when the automatic selection fails. --resume ID goes on.
     --resume ID with --lock, --exclude, --view0 or --instance selects again and stops again (masks first when an
     instance changed). These flags add to the choices made earlier.
+  - With --edit-parts, the job stops after the VLM's part list. --resume ID accepts the list, and --resume ID --parts F
+    replaces it. F is a JSON list of parts ([{name, parent, joint, count}], harpor.parts.propose) or an object with a
+    "parts" list, such as a copy of run/proposal.json.
+
+--articulated builds an object with moving parts: the job's VLM lists them (or --parts F gives the list), SAM 3 part
+masks split the mesh, and the agent gives the parts their joints, with the host's MuJoCo check and the judge in rounds
+(README.md note 10). --no-split, for an articulated job with an agent, skips the split of the mesh: the agent gets the
+mesh as one part object and cuts every part of the list itself. --effort sets the effort of the job's model (the agent
+session, the part list, the friction estimate and the judge); astra's Codex session runs at xhigh.
 
 --resume ID takes the next step for the job's state. A job whose build has not started takes the settings of its
 resume, and the printed command repeats them. A job that failed or was cancelled goes on from the first stage not done,
@@ -47,6 +56,7 @@ the same runs folder refuses to start, and this command refuses while they run.
 import argparse
 import contextlib
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -70,8 +80,9 @@ DONE, FAILED, BAD, WAITS = 0, 1, 2, 3  # exit codes
 ALWAYS = ("runs", "key_file")  # the flags that every next command repeats
 # The flags that reach job.json at the Start route, so a next command repeats them until then (Run.again).
 SETTINGS = ("prompt", "camera_topic", "lidar_topic", "calibration", "no_lidar", "n_views", "picks", "view0", "review",
-            "turntable", "agent", "lidar_geometry")
-LATE_SETTINGS = ("calibration", "view0")  # those that a job whose build has started still takes
+            "turntable", "agent", "lidar_geometry", "undistort", "effort", "articulated", "parts", "edit_parts",
+            "no_split")
+LATE_SETTINGS = ("calibration", "parts", "view0")  # those that a job whose build has started still takes
 LEFT_OUT = {"available": "usable, not picked", "excluded": "excluded", "no_mask": "no mask of the object",
             "small": "the mask is under 1% of the image", "inconsistent": "the mask disagrees with the other views"}
 
@@ -97,9 +108,10 @@ def local_key(agent, path=None):
     raise ValueError(f"{path} has no {var}= line")
 
 
-def first_not_done(state):
+def first_not_done(state, parts_confirmed=False):
     """app.js retryFrom without its stale-scale rule: "frames" while the input is not analyzed, else the first
-    build stage not done or skipped (None before any build, and when all are)."""
+    build stage not done or skipped (None before any build, and when all are). A job stopped at an unconfirmed
+    part list goes back to propose."""
     stage = {s["name"]: s for s in state["stages"]}
     if stage["frames"]["status"] != "done":
         return "frames"
@@ -108,7 +120,21 @@ def first_not_done(state):
         return None
     if stage["extract"]["status"] == "pending":
         return None
-    return x["name"]
+    unconfirmed = state.get("articulated") is True and state.get("parts_mode") == "vlm_edit" \
+        and stage.get("propose", {}).get("status") == "done" and not parts_confirmed
+    return "propose" if x["name"] == "parts" and unconfirmed else x["name"]
+
+
+def part_list(path):
+    """The parts of a --parts file; see the module docstring."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as e:
+        raise Stop(BAD, f"cannot read the part list: {e}") from None
+    parts = data.get("parts") if isinstance(data, dict) else data
+    if not isinstance(parts, list):
+        raise Stop(BAD, f'{path} is not a JSON list of parts or an object with a "parts" list')
+    return parts
 
 
 class Stop(Exception):
@@ -184,9 +210,25 @@ def check_settings(a, kind):
             (a.picks and not re.fullmatch(r"\d+(,\d+)*", a.picks or ""), "--picks takes frames such as 12,80,150"),
             (a.view0 is not None and not re.fullmatch(r"f?\d+", a.view0 or ""), "--view0 takes a frame such as 12"),
             (a.lock or a.exclude or a.instance, "--lock, --exclude and --instance answer a view review, on a resume"),
-            (a.key_file and agent == "none", "--key-file needs --agent astra, opus or fable")):
+            (a.key_file and agent == "none", "--key-file needs --agent astra, opus or fable"),
+            ((a.parts or a.edit_parts) and not a.articulated, "--parts and --edit-parts need --articulated"),
+            (a.parts and a.edit_parts, "--parts gives the list and --edit-parts asks the VLM for it: choose one"),
+            (a.no_split and not a.articulated, "--no-split needs --articulated: only such a job has a split to skip"),
+            (a.no_split and agent == "none",
+             "--no-split needs --agent astra, opus or fable: it is the agent that cuts the parts"),
+            (a.edit_parts and agent == "none", "--edit-parts needs --agent astra, opus or fable: there is no VLM without one"),
+            (a.articulated and agent == "none" and not a.parts,
+             "without an agent there is no VLM to list the parts: give --parts, or --agent astra, opus or fable"),
+            (a.effort and agent == "none", "--effort needs --agent astra, opus or fable"),
+            (a.effort and agent == "astra" and a.effort != "xhigh", "astra's Codex session runs at xhigh")):
         if bad:
             raise Stop(BAD, why)
+    if a.parts:
+        try:  # the Start route's check
+            jobs.parts_settings({"prompt": a.prompt, "agent": agent, "articulated": True,
+                                 "parts": {"mode": "user", "list": part_list(a.parts)}})
+        except ValueError as e:
+            raise Stop(BAD, f"{a.parts}: {server.part_reason(e)}") from None
 
 
 def place(src, path):
@@ -320,7 +362,7 @@ class Run:
         for w in job["warnings"]:
             say(f"warning: {w}")
         if job["status"] == "review":
-            return self.view_review(job)
+            return self.part_review() if steps.waits_for_parts(self.J, job) else self.view_review(job)
         if job["status"] == "done":
             return self.finished()
         if job["status"] == "failed":
@@ -339,6 +381,21 @@ class Run:
             say(f"agent: {printable(r.get('verdict'))}: {printable(r.get('reason'))}")
         say(f"results: {self.J / 'results.zip'}")
         return DONE
+
+    def part_review(self):
+        """Prints the VLM's part list and the next commands."""
+        parts, J = self.call("GET", "/parts"), self.J
+        for p in parts["proposal"]["parts"]:
+            count = f", {p['count']} of them" if p["count"] > 1 else ""
+            hint = f", {p['axis_hint']}" if p.get("axis_hint") else ""
+            role = f"{p['joint']} on {p['parent']}" if p["parent"] else "the base"
+            say(f"part: {p['name']}: {role}{count}{hint}")
+        if parts["photo"]:
+            say(f"the VLM saw this photo: {J / parts['photo']}")
+        say(f"to accept the list: {self.again()}")
+        proposal, replacing = J / steps.MARKERS["propose"], self.again("--parts", "EDITED.json")
+        say(f"to change it, edit a copy of {proposal} and run: {replacing}")
+        return WAITS
 
     def view_review(self, job):
         """Prints the view selection and the next commands."""
@@ -443,6 +500,18 @@ class Run:
                 "picks": [int(x) for x in a.picks.split(",")] if a.picks else []}
         if a.lidar_geometry is not None:
             body["lidar_geometry"] = a.lidar_geometry
+        if a.undistort:
+            body["undistort"] = True
+        if a.effort:
+            body["effort"] = a.effort
+        if a.articulated:
+            body["articulated"] = True
+        if a.no_split:
+            body["split"] = False
+        if a.parts:
+            body.update(parts_mode="user", parts=part_list(a.parts))
+        elif a.edit_parts:
+            body["parts_mode"] = "vlm_edit"
         if a.n_views is not None:
             body["n_views"] = a.n_views
         if a.view0 is not None:
@@ -475,7 +544,7 @@ class Run:
             raise Stop(BAD, f"the build of job {self.job_id} has started, so it keeps its settings. Start a new job to "
                             f"use {' '.join(late)}")
         viewed = a.lock or a.exclude or a.instance or a.view0 is not None
-        if job["status"] == "done" and (viewed or a.calibration):
+        if job["status"] == "done" and (viewed or a.calibration or a.parts):
             raise Stop(BAD, f"job {self.job_id} is done. Start a new job to change it")
         lidar = steps.lidar(job)
         if a.calibration and not (lidar or {}).get("topic"):
@@ -491,12 +560,18 @@ class Run:
             self.calibration(lidar["topic"])
         if viewed:
             return self.overrides()
+        if a.parts:
+            if not steps.waits_for_parts(J, job):
+                raise Stop(BAD, f"job {self.job_id} does not wait for its part list, so it takes no --parts")
+            self.call("POST", "/parts", json={"parts": part_list(a.parts), "api_key": self.key})
+            return self.follow()
         if job["status"] == "review":
             if job["stages"][steps.REVIEW_AFTER]["status"] != "done":
                 return self.ended(job)  # the automatic selection failed, so the build cannot go on yet
-            self.call("POST", "/continue", json={"api_key": self.key, **mode})
+            self.call("POST", "/continue", json={"api_key": self.key, **mode})  # also accepts a waiting part list
             return self.follow()
-        first = first_not_done({"stages": jobs.progress(J)})
+        first = first_not_done({"stages": jobs.progress(J), "articulated": steps.articulated(job),
+                                "parts_mode": steps.parts_mode(job)}, (job.get("parts") or {}).get("confirmed") is True)
         if first is None and mode:  # a done job's agent runs again in the other LiDAR geometry mode
             first = "agent"
         if first is None:
@@ -546,11 +621,20 @@ def parser():
     ap.add_argument("--view0", metavar="F", help="the frame of view 0; in a review, a pool frame such as f00012")
     ap.add_argument("--review", action="store_true", help="stop after the views are selected")
     ap.add_argument("--turntable", action="store_true", help="render a 360 video of the object")
+    ap.add_argument("--undistort", action="store_true",
+                    help="a rosbag's frames become pinhole images, with the calibration's K, D and distortion_model")
     ap.add_argument("--lidar-geometry", choices=steps.GEOMETRY_MODES, metavar="MODE",
                     help="how the agent uses the measured LiDAR returns: off, inspect (overlays and informational "
                          f"findings; default {steps.GEOMETRY_DEFAULT}) or sculpt (the sculpt helper and the host's "
                          "acceptance check, for a calibrated source)")
     ap.add_argument("--agent", choices=steps.AGENTS, help="the agent that refines the object (default none)")
+    ap.add_argument("--effort", choices=steps.EFFORTS,
+                    help="the effort of the job's model (default: each model's own; astra runs at xhigh)")
+    ap.add_argument("--articulated", action="store_true", help="build an object with moving parts")
+    ap.add_argument("--parts", metavar="F", help="the part list as a JSON file; on a resume, replace the VLM's list")
+    ap.add_argument("--edit-parts", action="store_true", help="stop after the VLM's part list")
+    ap.add_argument("--no-split", action="store_true",
+                    help="skip the split of the mesh into parts: the agent cuts every part of the list itself")
     ap.add_argument("--key-file", metavar="F",
                     help="the agent's key file (default ~/.config/harpor/openai.env or anthropic.env)")
     ap.add_argument("--lock", action="append", metavar="FRAMES", help="on a resume: always use these views")

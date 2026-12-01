@@ -186,12 +186,30 @@ def calibration_source(cal, name):
     return f"calibration {name}: K" + (f" and D ({model})" if model else "")
 
 
-def intrinsics(path, topic, info_topic, cal, cal_name, frame_size, warnings):
-    """The intrinsics record {source, K, D, model, R, size, frame_size}: the calibration's K, else the
-    camera topic's camera_info. Failed without either."""
+def undistorted(J, job, cal_sha):
+    """frames/undistort.json of a job whose extract stage undistorted the frames (job.json "undistort"), else
+    None. Failed when its frames were undistorted with another calibration than the job's: extract again."""
+    from harpor.webapp import steps
+
+    if not steps.undistort(job):
+        return None
+    rec = read_json(Path(J) / "frames" / "undistort.json")
+    if not isinstance(rec, dict) or rec.get("version") != steps.UNDISTORT_VERSION or \
+            rec.get("calibration_sha256") != cal_sha:
+        raise Failed("the frames were not undistorted with the job's calibration; build again from extract")
+    return rec
+
+
+def intrinsics(path, topic, info_topic, cal, cal_name, frame_size, warnings, und=None):
+    """The intrinsics record {source, K, D, model, R, size, frame_size}: the pinhole K of undistorted frames
+    (und: frames/undistort.json, from undistorted()), else the calibration's K, else the camera topic's
+    camera_info. Failed without any."""
     from harpor.webapp import rosbag
 
-    if cal is not None and cal.get("K") is not None:
+    if und is not None:
+        rec = {"source": f"undistorted frames (frames/undistort.json, from {calibration_source(cal or {}, cal_name)})",
+               "K": und["K"], "D": [], "model": None, "R": None, "size": list(und["size"])}
+    elif cal is not None and cal.get("K") is not None:
         model, D = cal.get("distortion_model"), cal.get("D") or []
         size = cal.get("image_size") or list(frame_size)
         rec = {"source": calibration_source(cal, cal_name), "K": cal["K"], "D": D, "model": model, "R": None,
@@ -570,12 +588,14 @@ def _rosbag_samples(J, names, path, topic, cam, camera, lid, source, job):
     from PIL import Image
 
     cal, cal_sha, cal_name = calibration(J, job, topic)
+    und = undistorted(J, job, cal_sha)
     frames = frame_names(J, names)
     st = path.stat()
     key = {"version": CACHE_VERSIONS["rosbag"], "kind": "rosbag",
            "input": {"name": path.name, "bytes": st.st_size, "mtime_ns": st.st_mtime_ns},
            "topics": {"camera": cam, "lidar": topic}, "calibration_sha256": cal_sha,
-           "window_ms": [WINDOW_S * 1000, WINDOW_MAX_S * 1000]}
+           "window_ms": [WINDOW_S * 1000, WINDOW_MAX_S * 1000],
+           **({"undistorted_K": und["K"]} if und is not None else {})}
     hit = cache_read(J, key, names)
     if hit is not None:
         samples, info, clouds = hit
@@ -607,7 +627,7 @@ def _rosbag_samples(J, names, path, topic, cam, camera, lid, source, job):
     r = int(read_span(listed))
     wins = read_windows(r)
     windows = [w for n in frames for w in wins[n]]
-    intr = intrinsics(path, cam, camera.get("camera_info"), cal, cal_name, sizes[frames[0]], warnings)
+    intr = intrinsics(path, cam, camera.get("camera_info"), cal, cal_name, sizes[frames[0]], warnings, und)
     tf_time = {n: int(stamps["header_ns" if stamps["clock"] == "header" else "log_ns"][int(n[1:])]) for n in frames}
     ext, T = extrinsic(path, camera.get("frame_id"), lid.get("frame_id"), topic, cal, cal_name, cal_sha, wins,
                        tf_time, warnings)

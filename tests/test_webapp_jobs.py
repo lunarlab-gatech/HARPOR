@@ -26,6 +26,7 @@ ICE = steps.Config(G=Path("/storage/ice1/5/0/ali497/gator"), runs=Path("/storage
                    code=Path("/storage/ice1/5/0/ali497/gator/HARPOR"))
 JOB = {"id": "20261015-120000-abcdef", "prompt": "coffee cup", "slug": "coffee_cup", "agent": "astra",
        "overrides": {"locked": [], "excluded": [], "instance": {"f00012": "1", "f00020": "none"}}}
+ART = {**JOB, "articulated": True, "parts": {"mode": "vlm", "list": [], "confirmed": False}}  # an articulated job
 # The spec's environment lines, copied from our ICE scripts, with the thread count open to the server's environment.
 STAGE_A = ('HF_HOME=$G/.cache/huggingface TORCH_HOME=$G/.cache/torch TORCH_EXTENSIONS_DIR=$G/.cache/torch_extensions '
            'OMP_NUM_THREADS=${OMP_NUM_THREADS:-16} CONDA_PREFIX=$G/envs/sam3d '
@@ -86,8 +87,8 @@ def test_commands_have_the_ice_environment():
         assert argv[2].startswith("set -eo pipefail\nG=/storage/ice1/5/0/ali497/gator\n"
                                   "J=/storage/ice1/5/0/ali497/gator/webapp_runs/20261015-120000-abcdef\n"
                                   "C=/storage/ice1/5/0/ali497/gator/HARPOR\n")
-        assert ("export " + STAGE_A in argv[2]) == (s in ("prep", "da3", "sam3d", "place", "agent", "align",
-                                                          "estimate", "turntable")), s
+        assert ("export " + STAGE_A in argv[2]) == (s in ("prep", "da3", "sam3d", "place", "propose", "parts", "agent",
+                                                          "align", "estimate", "turntable")), s
         assert env == {"PYTHONUNBUFFERED": "1"} and KEY not in argv[2]
     sc = {s: v[0][2] for s, v in scripts.items()}
     assert sc["masks"].endswith("\nexport HF_HOME=$G/.cache/huggingface\nrm -f \"$J/scene/sam3_coffee_cup/sam3.json\"\n"
@@ -255,7 +256,8 @@ def test_config_from_env(monkeypatch, tmp_path):
     assert cfg.G == tmp_path and cfg.runs == tmp_path / "webapp_runs"
     monkeypatch.setenv("WEBAPP_RUNS", str(tmp_path / "r"))
     assert steps.config_from_env().runs == tmp_path / "r"
-    assert [s["name"] for s in steps.STAGES if s["gpu"]] == ["masks", "da3", "sam3d", "vomp", "agent", "turntable"]
+    assert [s["name"] for s in steps.STAGES if s["gpu"]] == ["masks", "da3", "sam3d", "vomp", "parts", "agent",
+                                                              "turntable"]
 
 
 def test_estimate_stage_order():
@@ -264,7 +266,7 @@ def test_estimate_stage_order():
     that it adds there. It needs no GPU. A rerun deletes its photo sheet and nothing of align: summary.json is
     align's file."""
     n = steps.NAMES
-    assert n[n.index("sam3d"):n.index("agent")] == ["sam3d", "vomp", "place"]
+    assert n[n.index("sam3d"):n.index("agent")] == ["sam3d", "vomp", "place", "propose", "parts"]
     assert n[n.index("align"):n.index("turntable")] == ["align", "estimate", "mjcf", "usd", "urdf"]
     assert "estimate" in jobs.BUILD and "estimate" not in steps.GPU and "vomp" in jobs.BUILD and "vomp" in steps.GPU
     assert jobs.DERIVED["estimate"] == ("physics/estimate_views.jpg",) and jobs.DERIVED["align"] == ("physics",)
@@ -368,6 +370,11 @@ def test_done_markers_guard_and_skip(tmp_path):
     assert steps.skip("agent", J) is None
     (J / "run" / "placement.json").write_text(json.dumps({"check": {"mean_mask_iou": 0.31}}))
     assert "0.31 is below 0.5" in steps.skip("agent", J) and steps.skip("align", J) is None
+    # A job can let the agent run on a poor placement, to repair the mesh.
+    job = json.loads((J / "job.json").read_text())
+    (J / "job.json").write_text(json.dumps({**job, "ignore_low_iou": True}))
+    assert steps.skip("agent", J) is None
+    (J / "job.json").write_text(json.dumps(job))
     # A poor placement skips only the agent: the job's model still gives the friction.
     assert not any(steps.skip(s, J) for s in ("estimate", "mjcf", "usd", "urdf"))
 
@@ -397,6 +404,112 @@ def test_the_agent_and_estimate_stages_take_the_key(tmp_path):
     (J / "run").mkdir()
     (J / "run" / "placement.json").write_text(json.dumps({"check": {"mean_mask_iou": 0.31}}))
     assert steps.skip("agent", J).endswith("physics uses run/posed.glb") and steps.skip("estimate", J) is None
+
+
+def test_a_job_can_skip_the_split():
+    """job.json parts "split" false: the parts stage runs no SAM 3 part masks and no vote; whole makes the mesh one
+    part object, and the agent cuts the parts. The setting needs an articulated job with an agent, and a job that
+    splits stores no such key, so older jobs read as they did."""
+    parts = lambda job: steps.command("parts", job, ICE)[0][2]  # noqa: E731
+    assert steps.split(ART) and steps.split({}) and steps.split({"parts": {"split": True}})
+    usual = parts(ART)
+    assert "harpor.stage_a.part_masks" in usual and "harpor.parts.stage vote" in usual and " whole " not in usual
+    skipped = {**ART, "parts": {**ART["parts"], "split": False}}
+    assert not steps.split(skipped)
+    script = parts(skipped)
+    assert "part_masks" not in script and "stage vote" not in script and "sam3seg" not in script
+    assert script.index("harpor.parts.stage whole") < script.index("harpor.parts.stage split") < script.index(
+        "harpor.parts.stage finish")
+    base = {"prompt": "box", "agent": "opus", "articulated": True}
+    assert jobs.parts_settings({**base, "parts": {"mode": "vlm"}})["parts"] == {"mode": "vlm", "list": [],
+                                                                               "confirmed": False}
+    assert jobs.parts_settings({**base, "parts": {"mode": "vlm", "split": True}})["parts"] == {
+        "mode": "vlm", "list": [], "confirmed": False}
+    assert jobs.parts_settings({**base, "parts": {"mode": "vlm", "split": False}})["parts"] == {
+        "mode": "vlm", "list": [], "confirmed": False, "split": False}
+    typed = [{"name": "box body"}, {"name": "lid", "parent": "box body", "joint": "revolute"}]
+    for job, why in [({**base, "parts": {"split": "no"}}, "split is true or false"),
+                     ({**base, "articulated": False, "parts": {"split": False}}, "only an articulated job has a split"),
+                     ({**base, "agent": "none", "parts": {"mode": "user", "list": typed, "split": False}},
+                      "skipping the split needs an agent")]:
+        with pytest.raises(ValueError, match=why):
+            jobs.parts_settings(job)
+
+
+
+def test_a_job_from_before_the_parts_stages_reads_them_as_pending(tmp_path):
+    """A job.json written before propose and parts came back has no entry for them: they read as pending, so the
+    progress and the part list's wait work on it. Only these two (steps.ADDED): another missing record is an error
+    (test_every_stage_has_its_record)."""
+    J = tmp_path
+    (J / "logs").mkdir()
+    old = {"prompt": "toy box", "slug": "toy_box", "agent": "astra", "status": "review",
+           "stages": {s: dict(jobs.STAGE) for s in steps.NAMES if s not in ("propose", "parts")}}
+    (J / "job.json").write_text(json.dumps(old))
+    job = jobs.load(J)
+    assert job["stages"]["propose"] == job["stages"]["parts"] == jobs.STAGE
+    assert [s["name"] for s in jobs.progress(J)] == steps.NAMES and not steps.waits_for_parts(J, job)
+    assert "propose" not in json.loads((J / "job.json").read_text())["stages"]  # reading writes nothing
+
+
+def test_parts_stages_done_skip_and_pause(tmp_path):
+    J = tmp_path
+    job = {"prompt": "toy box", "slug": "toy_box", "agent": "astra", "articulated": False, "parts": dict(jobs.PARTS)}
+    (J / "job.json").write_text(json.dumps(job))
+    (J / "run").mkdir()
+    assert steps.skip("propose", J) == steps.skip("parts", J) == "turned off: rigid object"
+    assert not steps.articulated(job) and steps.needs_key("agent", job) and not steps.needs_key("propose", job)
+    assert steps.parts_mode(job) == "vlm" and not steps.needs_key("masks", job)
+    for mode, key in (("vlm", True), ("vlm_edit", True), ("user", False)):
+        art = {**job, "articulated": True, "parts": {"mode": mode, "list": [], "confirmed": False}}
+        none = {**art, "agent": "none"}  # no VLM: the user types the parts, and no stage takes a key
+        assert steps.parts_mode(art) == mode and steps.needs_key("propose", art) is key and steps.needs_key("agent", art)
+        assert steps.parts_mode(none) == "user" and not steps.needs_key("propose", none) and not steps.needs_key("agent", none)
+    with pytest.raises(ValueError, match="the parts mode is one of vlm, vlm_edit, user"):
+        steps.parts_mode({"parts": {"mode": "auto"}})
+
+    # An articulated job pauses after propose while its proposal is the VLM's list from "vlm_edit" and is
+    # not confirmed; the proposal decides, so a later change of agent does not skip the check.
+    art = {**job, "articulated": True, "parts": {"mode": "vlm_edit", "list": [], "confirmed": False}}
+    (J / "job.json").write_text(json.dumps(art))
+    assert steps.skip("propose", J) is None and steps.skip("parts", J) is None
+    assert not steps.done("propose", J) and not steps.pause_after("propose", J)
+    proposal = {"source": "vlm", "mode": "vlm_edit", "base": "body", "parts": []}
+    (J / "run" / "proposal.json").write_text(json.dumps(proposal))
+    assert steps.done("propose", J) and steps.pause_after("propose", J)
+    assert not any(steps.pause_after(s, J) for s in steps.NAMES if s != "propose")
+    paused = {**art, "status": "review", "stages": {"propose": {"status": "done"}}}
+    assert steps.waits_for_parts(J, paused) and not steps.waits_for_parts(J)  # job.json has no status
+    assert not steps.waits_for_parts(J, {**paused, "status": "queued"})
+    assert not steps.waits_for_parts(J, {**paused, "stages": {"propose": {"status": "running"}}})
+    (J / "job.json").write_text(json.dumps({**art, "agent": "none"}))
+    assert steps.pause_after("propose", J)
+    (J / "job.json").write_text(json.dumps({**art, "articulated": False}))
+    assert not steps.pause_after("propose", J)
+    (J / "job.json").write_text(json.dumps(art))
+    for p in ({**proposal, "mode": "vlm"}, {**proposal, "source": "user", "mode": "user"},
+              {**proposal, "source": "user"},  # a typed list, also the list of a job without an agent
+              {**proposal, "confirmed": True}):
+        (J / "run" / "proposal.json").write_text(json.dumps(p))
+        assert not steps.pause_after("propose", J) and not steps.waits_for_parts(J, paused)
+
+    assert not steps.done("parts", J)
+    (J / "run" / "parts.json").write_text("{}")
+    assert steps.done("parts", J)
+    (J / "physics" / "urdf").mkdir(parents=True)
+    (J / "physics" / "urdf" / "urdf.json").write_text(json.dumps({"name": "toy_box"}))
+    assert not steps.done("urdf", J)
+    (J / "physics" / "urdf" / "urdf.json").write_text(json.dumps({"name": "toy_box", "checked": {"links": 2}}))
+    assert steps.done("urdf", J)
+
+    # Without the agent the parts get no joints, and the UI says so.
+    (J / "job.json").write_text(json.dumps({**art, "agent": "none"}))
+    assert steps.skip("agent", J) == "turned off: without the agent the parts get no joints, and the job makes no " \
+                                     "physics files"
+    (J / "job.json").write_text(json.dumps(art))
+    (J / "run" / "placement.json").write_text(json.dumps({"check": {"mean_mask_iou": 0.31}}))
+    assert steps.skip("agent", J).endswith("physics uses run/parts.glb, whose parts get no joints")
+
 
 
 def test_lidar_stage_done_skip_guard_and_derived(tmp_path):
@@ -1041,7 +1154,7 @@ def test_runner_key_file_lives_only_during_the_keyed_stages(make_runner, tmp_pat
     job_id, J = ready_job(cfg, auto_continue=True)
     runner.submit_build(job_id, KEY)
     job = wait(J, "done")
-    skipped = ("lidar", "turntable")  # no LiDAR and no 360 video
+    skipped = ("lidar", "propose", "parts", "turntable")  # no LiDAR, a rigid object and no 360 video
     assert all(job["stages"][s]["status"] == ("skipped" if s in skipped else "done") for s in ["frames", *jobs.BUILD])
     assert job["key_ok"] is False
     assert job["slug"] == "box" and job_id not in runner._keys
@@ -1210,6 +1323,42 @@ def test_resume_starts_from_a_lidar_stage_that_is_not_current(make_runner, monke
     (J / "ran").unlink()
     assert runner.resume(job_id, "sam3d") == "lidar"
     assert wait(J, "review") and ran(J) == ["lidar", "select"] and steps.done("lidar", J)
+
+
+def test_resume_starts_from_extract_when_the_frames_were_undistorted_with_another_calibration(make_runner,
+                                                                                               monkeypatch):
+    """A job whose extract stage undistorted its frames (job.json "undistort") starts from extract after a change of
+    the calibration, since its frames are stale too, and stops at the review again."""
+    runner, cfg = make_runner()
+    real_done = steps.done
+
+    def command(stage, job, cfg, key_file=None):
+        J = cfg.runs / job["id"]
+        if stage == "extract":  # pool frames and the record of the calibration they were undistorted with
+            rec = {"version": steps.UNDISTORT_VERSION, "calibration_sha256": (job.get("calibration") or {}).get("sha256")}
+            script = (f"mkdir -p scene/images && touch scene/images/f00000.png && echo '{{\"names\": {{\"0\": "
+                      f"\"f00000\"}}}}' > frames/pool.json && echo '{json.dumps(rec)}' > frames/undistort.json "
+                      "&& echo extract >> ran")
+            return ["bash", "-c", script], str(J), {}
+        return ["bash", "-c", f"touch done_{stage} && echo {stage} >> ran"], str(J), {}
+
+    def ran(J):
+        return (J / "ran").read_text().split() if (J / "ran").exists() else []
+
+    monkeypatch.setattr(steps, "command", command)
+    monkeypatch.setattr(steps, "done", lambda stage, J: real_done(stage, J) if stage == "extract"
+                        else (Path(J) / f"done_{stage}").exists() or stage == "frames")
+    job_id, J = ready_job(cfg, source={"kind": "rosbag", "topic": "/cam"})
+    jobs.update(J, calibration={"name": "c.yaml", "sha256": "1" * 64})
+    runner.submit_build(job_id, None, agent="none", undistort=True)
+    job = wait(J, "review")
+    assert job["undistort"] is True and ran(J)[0] == "extract" and steps.done("extract", J)
+    jobs.update(J, calibration={"name": "d.yaml", "sha256": "2" * 64})
+    assert not steps.done("extract", J)
+    (J / "ran").unlink()
+    assert runner.resume(job_id, "sam3d") == "extract"
+    assert wait(J, "review") and ran(J)[0] == "extract" and steps.done("extract", J)
+    assert json.loads((J / "frames" / "undistort.json").read_text())["calibration_sha256"] == "2" * 64
 
 
 def test_a_stale_scale_says_why(tmp_path, fake_stages):
@@ -1708,13 +1857,68 @@ def test_agent_step_runs_a_fresh_refinement_session(tmp_path, monkeypatch):
     assert calls == [(J / "agent" / "s", "/sif/agent.sif", J / "key.env", agent_step.BUDGET_S)] and agent_step.BUDGET_S == 900.0
     assert not (J / "agent" / "s" / "work" / "stale.txt").exists()
     m = json.loads((J / "agent" / "s" / "control" / "manifest.json").read_text())
-    assert "mode" not in m and len(m["views"]) == 2 and m["units"] == "meters"
+    assert m["mode"] == "refinement" and len(m["views"]) == 2 and m["units"] == "meters"
     assert m["source"] == agent_step.source("toy box", 2, "video")
     assert "2 frames from a video of the toy box" in m["source"] and "Depth Anything 3 cameras" in m["source"]
     assert (J / "agent" / "s" / "original.glb").read_bytes() == (J / "run" / "posed.glb").read_bytes()
     assert r["verdict"] == "fallback_original" and r["key_found_in"] == []
     assert json.loads((J / "agent" / "result.json").read_text()) == json.loads((J / "agent" / "s" / "result.json").read_text())
     assert steps.next_glb(J) == J / "run" / "posed.glb"
+
+
+def test_agent_step_runs_an_articulation_session(tmp_path, monkeypatch, capsys):
+    """An articulated job whose parts stage made run/parts.glb gets the articulation mode: parts.glb as the
+    original, run/parts.json as input/parts.json, and 900 s."""
+    import tempfile
+
+    from harpor.agent import controller as C
+    from harpor.agent.fake_agent import write_glb
+
+    J = run_folder(tmp_path)
+    job = {**json.loads((J / "job.json").read_text()), "articulated": True}
+    (J / "job.json").write_text(json.dumps(job))
+    write_glb(J / "run" / "parts.glb", "parts", 0.2)
+    monkeypatch.setenv("HARPOR_MUJOCO", sys.executable)
+    with pytest.raises(SystemExit, match="the parts stage did not finish"):
+        agent_step.run(J, "/sif/agent.sif", J / "key.env")
+    parts = {"version": 1, "frame": "W", "glb": "parts.glb", "base": "body", "parts": [], "seams": []}
+    (J / "run" / "parts.json").write_text(json.dumps(parts))
+    budgets = []
+
+    def container(root, sif, key_file, budget_s):
+        budgets.append(budget_s)
+        r = C.run_session(root, [sys.executable, "-c", "pass"], blender=FAKE_BLENDER,
+                          sock_dir=tempfile.mkdtemp(prefix="harpor-"), budget_s=budget_s)
+        r["key_found_in"] = C.find_key(root, key_file)
+        write_json(Path(root) / "result.json", r)
+        return r
+
+    monkeypatch.setattr("harpor.agent.physics_review.prepare", lambda *a, **k: None)
+    monkeypatch.setattr(C, "run_container_session", container)
+    monkeypatch.setenv("HARPOR_MUJOCO", "/no/such/python")
+    with pytest.raises(SystemExit, match="HARPOR_MUJOCO is '/no/such/python', not the python of envs/mujoco"):
+        agent_step.run(J, "/sif/agent.sif", J / "key.env")
+    monkeypatch.setenv("HARPOR_MUJOCO", sys.executable)
+    r = agent_step.run(J, "/sif/agent.sif", J / "key.env")
+    root = J / "agent" / "s"
+    m = json.loads((root / "control" / "manifest.json").read_text())
+    assert budgets == [agent_step.ARTICULATED_BUDGET_S] == [1500.0] and (m["mode"], m["parts"]) == ("articulation", "input/parts.json")
+    assert m["source"] == agent_step.source("toy box", 2, "video", parts=True) and "split into parts" in m["source"]
+    assert json.loads((root / "work" / "input" / "parts.json").read_text()) == parts
+    assert (root / "original.glb").read_bytes() == (J / "run" / "parts.glb").read_bytes()
+    # The agent exits at once, so each round leaves no candidate: the build and two repairs, each with its budget.
+    assert [x["kind"] for x in r["rounds"]] == ["build", "repair", "repair"]
+    assert (r["mode"], r["verdict"], r["timings"]["budget_s"], r["candidate_built"]) == \
+        ("articulation", "fallback_original", 1500.0 + 2 * C.ROUND_BUDGET_S["repair"], True)
+    assert r["joints_delivered"] == 0
+    out = capsys.readouterr().out
+    assert "session: articulation, build budget 1500 s" in out
+    assert "articulation: 0 joints delivered, 0 set_joint changes, 0 parts added, 0 face moves, 0 articulation " \
+           "reviews, 0 simulations" in out
+    assert agent_step.mode(J, {**job, "articulated": False}) == "refinement"
+    (J / "run" / "parts.glb").unlink()
+    assert agent_step.mode(J, job) == "refinement"
+
 
 
 def test_agent_step_prints_the_agents_text_on_clean_lines(tmp_path, monkeypatch, capsys):
@@ -2107,7 +2311,7 @@ def test_fake_build_end_to_end(make_runner, tmp_path):
 
     runner.resume(job_id, "sam3d")
     job = wait(J, "done")
-    skipped = ("topics", "lidar", "turntable")  # video input, no LiDAR and no 360 video
+    skipped = ("topics", "lidar", "propose", "parts", "turntable")  # video input, no LiDAR, rigid, no 360 video
     assert [s for s in steps.NAMES if job["stages"][s]["status"] != "done"] == list(skipped)
     assert all(job["stages"][s]["status"] == "skipped" for s in skipped)
     assert job["stages"]["turntable"]["note"] == "turned off" and not (J / "turntable").exists()
@@ -2179,3 +2383,101 @@ def test_the_lidar_geometry_setting(make_runner, monkeypatch):
     wait(J, "done")
     ran = (J / "ran").read_text().split()
     assert ran[0] == "agent:sculpt" and "select:sculpt" not in ran and jobs.load(J)["lidar_geometry"] == "sculpt"
+
+
+@pytest.mark.parametrize("mode, agent", [("vlm", "astra"), ("vlm_edit", "fable"), ("user", "none")])
+def test_fake_articulated_build_end_to_end(make_runner, tmp_path, mode, agent):
+    """The fake box with a lid, per parts mode: "vlm" runs through, "vlm_edit" stops for the list after
+    propose, and "user" (here without an agent) takes the typed list, whose parts get no joints. Without an agent
+    there is no model to estimate the friction, so the physics exports are off too (steps.NO_KEY_SKIPPED)."""
+    for m in ("av", "trimesh", "mujoco", "harpor.webapp.video", "harpor.webapp.views", "harpor.webapp.physics_auto"):
+        pytest.importorskip(m)
+    from harpor.parts import joints as joint_spec
+    from harpor.parts.stage import mesh_nodes
+    from harpor.physics.align import read_glb
+    from test_webapp_server import write_video
+
+    runner, cfg = make_runner()
+    from harpor.agent.tools import MODELS
+
+    key = {"astra": KEY, "fable": OPUS_KEY, "none": None}[agent]
+    job_id, upload = jobs.create_job(cfg.runs, "lid clip.mov")
+    J = cfg.runs / job_id
+    write_video(upload)
+    runner.submit_analyze(job_id)
+    wait(J, "ready")
+    jobs.update(J, mode="auto", prompt="Wooden box", n_views=4, auto_continue=True)
+    typed = [{"name": "box body"}, {"name": "lid", "parent": "box body", "joint": "revolute"},
+             {"name": "drawer", "parent": "box body", "joint": "prismatic"}]
+    runner.submit_build(job_id, key, agent=agent, articulated=True, parts={"mode": mode, "list": typed if mode == "user" else []},
+                        turntable=mode == "vlm")  # one case asks for the 360 video
+    base, lid = ("box_body", "lid") if mode == "user" else ("body", "lid")
+    if mode == "vlm_edit":  # auto_continue does not skip this pause
+        job = wait(J, "review")
+        assert steps.waits_for_parts(J, job) and job["stages"]["parts"]["status"] == "pending"
+        proposal = json.loads((J / "run" / "proposal.json").read_text())
+        assert (proposal["source"], proposal["model"]) == ("vlm", MODELS[agent])
+        assert [p["name"] for p in proposal["parts"]] == ["body", "lid"]
+        lid = "top_lid"
+        assert runner.resume(job_id, "sam3d", confirm_parts=True,
+                             parts_list=[{"name": "body"}, {"name": "top lid", "parent": "body", "joint": "revolute"}]) == "parts"
+    job = wait(J, "done", "failed")
+    assert job["status"] == "done", (job["error"], (J / "logs" / f"{job['error'].split(':')[0]}.log").read_text()[-3000:]
+                                     if job["error"] else "")
+    skipped = {"topics", "lidar"} | ({"agent", *steps.NO_KEY_SKIPPED} if agent == "none" else set()) | (
+        {"turntable"} if mode != "vlm" else set())
+    assert {s: job["stages"][s]["status"] for s in steps.NAMES} == {s: "skipped" if s in skipped else "done" for s in steps.NAMES}
+    assert job["parts"]["mode"] == mode and job["parts"]["confirmed"] is (mode == "vlm_edit")
+
+    # The split: the base and the lid, the seam's four lines; a third typed part is not found.
+    parts = json.loads((J / "run" / "parts.json").read_text())
+    found = [p["name"] for p in parts["parts"] if p["status"] == "found"]
+    assert found == [base, lid] and [p["parent"] for p in parts["parts"][:2]] == [None, base]
+    assert [p["prompt"] for p in parts["parts"] if p["status"] == "not_found"] == (["drawer"] if mode == "user" else [])
+    assert len(parts["seams"]) == 1 and len(parts["seams"][0]["lines"]) == 4
+    assert sorted(n for n, _, _ in mesh_nodes(J / "run" / "parts.glb")) == sorted(found)
+    cams = json.loads((J / "run" / "cameras.json").read_text())
+    assert all((J / "run" / "parts" / "sam3" / "check" / f"{c['name']}.jpg").is_file() for c in cams)
+    with np.load(J / "run" / "parts" / "faces.npz") as f:
+        assert list(f["names"]) == found and set(f["part"].tolist()) == {0, 1}
+
+    aligned = json.loads((J / "physics" / "aligned.json").read_text())
+    assert sorted(p.stem for p in (J / "physics" / "links").glob("*.glb")) == sorted(found)
+    summary = json.loads((J / "physics" / "summary.json").read_text())
+    assert sorted(summary["links"]) == sorted(found) and summary["rigid_body_covers"] == sorted(found)
+    assert np.isclose(summary["rigid_body"]["mass"], sum(r["rigid_body"]["mass"] for r in summary["links"].values()))
+    zipped = set(zipfile.ZipFile(J / "results.zip").namelist())
+    assert {"parts.glb", "parts.json"} <= zipped
+    assert ("turntable.mp4" in zipped) is (mode == "vlm")
+    if mode == "vlm":  # the 360 video of the agent's parts with joints, all parts in it
+        rec = json.loads((J / "turntable" / "turntable.json").read_text())
+        assert (rec["glb"], rec["codec"], rec["frames"]) == ("agent/s/work/exports/001.glb", "h264", 240)
+    if agent == "none":  # no joints, and no physics exports
+        assert job["stages"]["agent"]["note"].startswith("turned off: without the agent the parts get no joints")
+        assert steps.next_glb(J) == J / "run" / "parts.glb" and steps.agent_glb(J) is None
+        assert aligned["joints"] == {} and not (J / "physics" / "mjcf").exists()
+        assert not {"refined.glb", "evidence.json", "urdf/model.urdf", "mjcf/scene.xml"} & zipped
+    else:
+        mj = json.loads((J / "physics" / "mjcf" / "mjcf.json").read_text())
+        urdf = json.loads((J / "physics" / "urdf" / "urdf.json").read_text())["checked"]
+        assert {"urdf/model.urdf", "mjcf/scene.xml", "usd/usd.json"} <= zipped
+        r = json.loads((J / "agent" / "result.json").read_text())
+        assert (r["mode"], r["verdict"], r["joints_delivered"]) == ("articulation", "articulated", 1)
+        assert set(r["counts"]) == {"exports", "reviews", "checkpoints", "joints", "parts_added", "faces_moved",
+                               "articulation_reviews"}
+        # The lid's requirement is found, so the result has the keys of a session in rounds, and the evidence.
+        assert [x["kind"] for x in r["rounds"]] == ["build"] and r["requirements"]["pass"] == 1
+        assert [q["part"] for q in parts["requirements"] if q["status"] == "found"] == [lid]
+        assert "evidence.json" in zipped
+        assert steps.next_glb(J) == steps.agent_glb(J) == J / "agent" / "s" / "work" / "exports" / "001.glb"
+        assert joint_spec.read_joints(read_glb(steps.next_glb(J))[0])[lid]["frame"] == "W"
+        assert set(aligned["joints"]) == {lid} and aligned["joints"][lid]["frame"] == "S"
+        assert (mj["root"], list(mj["links"]), mj["compiled"]["njnt"]) == (base, found, 2)
+        assert [(j["child"], j["parent"], j["type"]) for j in mj["joints"]] == [(lid, base, "revolute")]
+        probe = mj["compiled"]["probe"][0]  # the lid's front edge goes up as it opens
+        assert probe["max_move_m"] > 0.1 and probe["upper"][1][2] > probe["rest"][1][2] + 0.1
+        assert (urdf["links"], urdf["joints"], urdf["missing"]) == (2, 1, [])
+        usd = json.loads((J / "physics" / "usd" / "usd.json").read_text())["checked"]
+        assert [j["type"] for j in usd["joints"]] == ["PhysicsRevoluteJoint"] and "refined.glb" in zipped
+    assert not list(runner.key_dir.iterdir())
+    assert not any(k.encode() in p.read_bytes() for p in all_files(tmp_path) for k in (KEY, OPUS_KEY))

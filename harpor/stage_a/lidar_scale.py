@@ -325,6 +325,51 @@ def unproject(u, v, K, D, model, size_wh):
     return x, y, ok & (np.hypot(pu - u, pv - v) <= UNPROJECT_TOL_PX)
 
 
+def pinhole_like(K, size_wh):
+    """The pinhole K of an undistorted frame of size size_wh (video extract, job.json "undistort"): one focal
+    length, the mean of K's fx and fy, so the centre keeps its scale, and the principal point at the image's centre
+    (pixel centres at integers). A wide fisheye loses its outer ring, which a pinhole of this focal length cannot
+    show."""
+    K = np.asarray(K, float)
+    W, H = size_wh
+    f = 0.5 * (K[0, 0] + K[1, 1])
+    return np.array([[f, 0.0, (W - 1) / 2], [0.0, f, (H - 1) / 2], [0.0, 0.0, 1.0]])
+
+
+def undistort_map(K, D, model, size_wh, K_out, out_wh):
+    """Where each pixel of a pinhole image (K_out, size out_wh, no distortion) lies in the distorted image (K, D,
+    model, size size_wh): (us, vs), float32 arrays of shape (H_out, W_out), pixel centres at integers. NaN where the
+    pixel's ray lands outside the distorted image or past the fold of its distortion curve (project's guards)."""
+    W, H = out_wh
+    Ko = np.asarray(K_out, float)
+    u, v = np.meshgrid(np.arange(W, dtype=float), np.arange(H, dtype=float))
+    y = (v - Ko[1, 2]) / Ko[1, 1]
+    x = (u - Ko[0, 2] - Ko[0, 1] * y) / Ko[0, 0]
+    pu, pv, _, ok = project(np.c_[x.ravel(), y.ravel(), np.ones(x.size)], K, D, model, size_wh)
+    pu, pv = np.where(ok, pu, np.nan), np.where(ok, pv, np.nan)
+    return pu.reshape(H, W).astype(np.float32), pv.reshape(H, W).astype(np.float32)
+
+
+def remap(img, us, vs):
+    """img, uint8 (h, w) or (h, w, c), sampled bilinearly at us, vs (undistort_map; pixel centres at integers):
+    an image of us's shape, black where us or vs is NaN or outside img's pixel centres."""
+    a = np.asarray(img)
+    h, w = a.shape[:2]
+    us, vs = np.asarray(us, np.float32), np.asarray(vs, np.float32)
+    with np.errstate(invalid="ignore"):
+        inside = (us >= 0) & (us <= w - 1) & (vs >= 0) & (vs <= h - 1)  # NaN is outside
+    x, y = np.where(inside, us, 0.0), np.where(inside, vs, 0.0)
+    x0 = np.minimum(np.floor(x), max(w - 2, 0)).astype(np.int64)
+    y0 = np.minimum(np.floor(y), max(h - 2, 0)).astype(np.int64)
+    fx, fy = x - x0, y - y0
+    x1, y1 = np.minimum(x0 + 1, w - 1), np.minimum(y0 + 1, h - 1)
+    if a.ndim == 3:
+        fx, fy, inside = fx[..., None], fy[..., None], inside[..., None]
+    af = a.astype(np.float32)
+    out = (1 - fy) * ((1 - fx) * af[y0, x0] + fx * af[y0, x1]) + fy * ((1 - fx) * af[y1, x0] + fx * af[y1, x1])
+    return np.clip(np.rint(np.where(inside, out, 0.0)), 0, 255).astype(np.uint8)
+
+
 def zbuffer(iu, iv, z, hw, tol=ZBUFFER_TOL, abs_tol=ZBUFFER_ABS):
     """Which points (pixel indices iu, iv on a grid of size hw, depth z) to keep: z at most (1 + tol)
     times the nearest z in their 3x3 neighbourhood, plus abs_tol meters. A LiDAR beside the camera sees

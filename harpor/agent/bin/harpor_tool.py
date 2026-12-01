@@ -4,7 +4,11 @@ The helpers run on the host in the controller's tool server. This script sends i
 the Unix socket in HARPOR_TOOL_SOCKET, prints the reply and exits with the helper's exit code. It uses only
 the standard library, because it runs on the container's system python3.
 
-    harpor_tool.py export_glb|review|checkpoint|finish [args...]
+    harpor_tool.py export_glb|review|checkpoint|finish|set_joint|add_part|move_faces|review_articulation|simulate
+                   [args...]
+
+set_joint, add_part, move_faces, review_articulation and simulate work only in the articulation mode
+(README.md note 10).
 """
 
 import json

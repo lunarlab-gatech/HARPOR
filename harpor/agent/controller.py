@@ -1,12 +1,15 @@
 """Agent-stage controller (README.md note 5).
 
-Prepares the session folder, runs the agent under a watchdog with a 900 s budget (BUDGET_S), serves the helper
-commands from the host, checks GLBs as paper A.4 describes and against the original's size, and picks the
-deliverable with the fallback order. A session with rounds (prepare_session rounds=True) runs in
-rounds, as PhysAg3D's repair loop does (paper A.3, A.4; run_rounds): a build, then repairs while the host's
-check (harpor.agent.validate) finds something an agent can fix, each round with a new agent. Each build or repair keeps its pick as a candidate in
-control/candidates, and the session delivers the best of them (select_candidate, paper A.6). The agent is one
-of two, chosen per session in prepare_session and recorded in control/agent.json:
+Prepares the session folder, runs the agent under a watchdog with a 900 s budget (BUDGET_S; the caller passes its own,
+such as the articulated build budget of harpor.webapp.agent_step), serves the helper commands from the host, checks
+GLBs as paper A.4 describes and against the original's size, and picks the deliverable with the fallback order. A
+session's mode (prepare_session) is "refinement", on the posed mesh, or "articulation", on the split parts.glb of an
+articulated object (README.md note 10). A session with rounds (prepare_session rounds=True) runs in rounds, as
+PhysAg3D's repair loop does (paper A.3, A.4; run_rounds): a build, then repairs, or for an articulation one planning
+round (replan), while the host's check (harpor.agent.validate, and for an articulation the judge,
+harpor.agent.physics_review) finds something an agent can fix, each round with a new agent. Each build or repair
+keeps its pick as a candidate in control/candidates, and the session delivers the best of them (select_candidate,
+paper A.6). The agent is one of two, chosen per session in prepare_session and recorded in control/agent.json:
 
   codex    GPT-6.2-Astra through the Codex CLI. The paper ran GPT-6-Astra the same way. The CLI runs in an
            Apptainer container that holds the API key (apptainer_command).
@@ -17,18 +20,22 @@ of two, chosen per session in prepare_session and recorded in control/agent.json
 
 Session layout:
 
-  root/original.glb   the controller's own copy of the generator output
+  root/original.glb   the controller's own copy of the generator output (refinement), or of the split
+                      parts.glb (articulation)
   root/result.json    the result record
   root/control/       host only: events.jsonl (what the helpers did, with GLB hashes; the deliverable
                       and the deadline come from it, and from a round's own events in rounds),
                       budget.json, manifest.json, agent.json, candidate.log, previews.log, exports/
                       (the host's copy of each export and its report) and staging/ (where Blender
-                      writes them first, tools.export_glb); rounds.json (has_rounds); in
-                      rounds also validate/ of the host's checks, candidates/vNN/
+                      writes them first, tools.export_glb); rounds.json (has_rounds); in articulation also
+                      parts.json, ranges.json of the host's checks, and physics/ and physics_checks/ of the judge
+                      (harpor.agent.physics_review); in rounds also validate/ of the host's checks, candidates/vNN/
                       (store_candidate) and evidence.json (harpor.agent.evidence)
   root/work/          mounted as /work: AGENTS.md (codex only), input/, original/, candidate.blend,
-                      exports/, reviews/, checkpoints/, run_budget.json, finish.json; in rounds also
-                      evidence/round_NN.json (the check of each build)
+                      exports/, reviews/, checkpoints/, run_budget.json, finish.json; in articulation
+                      also input/parts.json, input/physics.json, set_joint/, joints.json, reviews_articulation/,
+                      simulate/ and evidence/physics_<sha16>/ (the judge's clips); in rounds also
+                      evidence/round_NN.json (the check of each build) and the plan.md of a planning round
   root/session/       prompt.txt and stderr.log; for codex the CLI's event log codex.jsonl and
                       codex_home/ for CODEX_HOME, mounted as /session in its container; for claude
                       the agent's log claude.jsonl, its stdout claude_stdout.log and system.md, a copy
@@ -66,18 +73,24 @@ from harpor import frames as F
 from harpor.fileio import read_json, write_json, write_text
 from harpor.agent import evidence, lidar_geometry, prompts, surface, tools, validate
 from harpor.agent.server import ToolServer
+from harpor.parts import joints as joint_spec
 
 BUDGET_S = 900.0  # a build round's, for every agent; the paper's 600 s ran out in every GPT-6.2-Astra build of 2026-11-21
-MAX_BUILDS = 3  # paper A.4: the build and at most 2 repairs
+MAX_BUILDS = 3  # paper A.4: the build and at most 2 repairs; a planning round (replan) is not a build
 REPAIR_BUDGET_S = 450.0  # a build takes the budget_s of the caller
+ROUND_BUDGET_S = {"repair": REPAIR_BUDGET_S, "replan": 300.0}  # PhysAg3D allows one structural replan (Table 6)
+MODES = ("refinement", "articulation")  # a session's mode (prepare_session)
 # What a round leaves in root/session, moved to session/rounds/NN/ when the next round starts (start_round).
 ROUND_FILES = ("codex.jsonl", "claude.jsonl", "stderr.log", "claude_stdout.log", "last_message.txt", "prompt.txt")
-# Of result.json's rounds: no why, a finding's text.
-FINDING_KEYS = ("code", "measured", "expected")
+# Of result.json's rounds: no why, a finding's text. link and measured can still name links of the agent's GLB.
+FINDING_KEYS = ("code", "requirement", "link", "measured", "expected")
+OUTCOMES = ("pass", "fail", "inconclusive", "unassessed")  # of a requirement (paper A.3)
 # What a stored candidate's rank compares, in order (rank): a passing round comes first, ahead of paper A.6's order;
-# then, with LiDAR evidence, the host-verifiable regions it resolved and its mean gain on them in whole multiples of
-# the range tolerance (lidar_geometry.rank_terms: a gain inside the tolerance is a tie).
-RANK = ("round outcome pass", "LiDAR regions resolved", "LiDAR gain", "source not an export", "version")
+# then the required requirements that pass (an articulation's; none in a refinement), then, with LiDAR evidence, the
+# host-verifiable regions it resolved and its mean gain on them in whole multiples of the range tolerance
+# (lidar_geometry.rank_terms: a gain inside the tolerance is a tie).
+RANK = ("round outcome pass", "required requirements passing", "LiDAR regions resolved", "LiDAR gain",
+        "source not an export", "version")
 AGENT_DIR = Path(__file__).resolve().parent
 REPO = AGENT_DIR.parents[1]  # claude_agent runs from here, as `python -m harpor.agent.claude_agent`
 CODEX_ENV = {"CODEX_HOME": "/session/codex_home"}
@@ -286,10 +299,14 @@ def agent_record(agent, effort=None, model=None):
 
 
 def prepare_session(root, prompt, views, *, source, metric, original=None, agent="codex", effort=None, model=None,
-                    rounds=False, lidar=None):
-    """Write the session folder of a refinement of original.
+                    rounds=False, lidar=None, mode="refinement", parts=None, budget_s=None):
+    """Write the session folder of a refinement of original, or of an articulation of its parts.
 
-    prompt: None for the refinement prompt (harpor.agent.prompts). views: dicts with K, w2c
+    mode: "refinement" (the posed mesh) or "articulation" (README.md note 10): the agent gives the split parts.glb, the
+    original, its joints, and parts (run/parts.json of the parts stage) goes to work/input/parts.json, which the
+    manifest names, and to control/parts.json, the copy that the host's checks read (harpor.agent.validate);
+    budget_s, the articulation's build budget, goes into its prompt's budget sentence (prompts.load).
+    prompt: None for the mode's prompt (harpor.agent.prompts). views: dicts with K, w2c
     (OpenCV world-to-camera in W), width, height, and image and mask files. agent: "codex" (GPT-6.2-Astra
     through the Codex CLI, at the xhigh effort of codex/config.toml) or "claude" (model through
     claude_agent at effort: by default Claude Opus 5.5 at xhigh; model can also be Claude Fable 5.2).
@@ -299,8 +316,12 @@ def prepare_session(root, prompt, views, *, source, metric, original=None, agent
     in control/lidar and work/input/lidar (lidar_geometry.freeze), and the prompt gets prompts.lidar_text of the mode
     that runs. control/lidar/manifest.json records the requested and the effective mode.
     """
+    if mode not in MODES:
+        raise ValueError(f"mode is one of {', '.join(MODES)}, not {mode!r}")
+    if (parts is not None) != (mode == "articulation"):
+        raise ValueError("parts (run/parts.json) goes with the articulation mode, and only with it")
     record = agent_record(agent, effort, model)
-    prompt = prompts.load() if prompt is None else prompt
+    prompt = prompts.load(mode, budget_s if mode == "articulation" else None) if prompt is None else prompt
     root, work = Path(root), Path(root) / "work"
     for d in ("input", "exports", "reviews", "checkpoints"):
         (work / d).mkdir(parents=True, exist_ok=True)
@@ -328,6 +349,7 @@ def prepare_session(root, prompt, views, *, source, metric, original=None, agent
             e[key] = str(dst.relative_to(work))
         entries.append(e)
     m = {
+        "mode": mode,
         "frame": "W, the OpenCV frame of input view 0: x right, y down, z forward",
         "glb_axes": "glTF; (x, y, z)_W = (x, -z, y)_glTF, which Blender's stock glTF importer applies",
         "w_from_gltf": F.W_FROM_GLTF.tolist(),
@@ -336,15 +358,19 @@ def prepare_session(root, prompt, views, *, source, metric, original=None, agent
         "units": "meters" if metric else "relative: one unknown scale shared by all views",
         "views": entries,
     }
+    if parts is not None:
+        shutil.copyfile(parts, work / "input" / "parts.json")
+        shutil.copyfile(parts, root / "control" / "parts.json")
+        m["parts"] = "input/parts.json"
     write_json(work / "input" / "manifest.json", m)
     write_json(root / "control" / "manifest.json", m)
     shutil.copyfile(original, root / "original.glb")
     (work / "original" / "previews").mkdir(parents=True)
     shutil.copyfile(original, work / "original" / "original.glb")
-    mode = None
+    effective = None
     if lidar is not None:
-        mode = lidar_geometry.freeze(root, entries, lidar)["mode"]["effective"]
-    prompt += prompts.lidar_text(mode)
+        effective = lidar_geometry.freeze(root, entries, lidar)["mode"]["effective"]
+    prompt += prompts.lidar_text(effective, mode)
     if rounds:
         prompt += prompts.GUIDANCE
     (root / "session" / "prompt.txt").write_text(prompt, encoding="utf-8")
@@ -362,7 +388,8 @@ def _capped(s, cap):
 
 def deadline(t0, budget_s, events, now):
     """The controller's own deadline: t0 + budget + the time of the helpers that run off the clock
-    (tools.OFF_CLOCK: export_glb), each run capped at its kind's timeout and the total at tools.MAX_EXCLUDED_S.
+    (tools.OFF_CLOCK: export_glb, and simulate's check after its export), each run capped at its kind's
+    timeout and the total at tools.MAX_EXCLUDED_S.
 
     The tool server runs one request at a time, so only the newest run without its _done event can be
     running; it counts up to now, so the clock pauses during it. events: this round's (tools.round_events).
@@ -411,7 +438,7 @@ def run_agent(root, cmd, env=None, budget_s=BUDGET_S, poll_s=0.5, kill_after_s=5
     SIGINT goes to the group at the deadline, or finish_wait_s after the finish helper ran, and SIGKILL
     follows kill_after_s later. Under Apptainer the container has its own PID namespace, so the group
     signal also ends processes the agent started in a new session. The deadline moves by the export
-    time that the helpers record in root/control (deadline). Both read only this round's
+    and simulate time that the helpers record in root/control (deadline). Both read only this round's
     events (tools.round_events), so an earlier round's finish does not end this one. The group is
     always killed on the way out, also when the watchdog itself fails.
     """
@@ -452,9 +479,10 @@ def check_glb(path):
     """Validity per paper A.4: parses, re-imports, finite vertices, materials. No quality filter.
 
     Vertices must be finite after the node transforms too, because the pose is baked into the asset.
-    Its nodes must form trees, as glTF requires (node_parents), and no image may be too large to decode
-    (harpor.agent.surface.large_image). The file is read once, without following a symlink. Returns None for a
-    valid GLB, else the reason.
+    Its nodes must form trees, as glTF requires (harpor.parts.joints.parents), and no image may be too large to
+    decode (harpor.agent.surface.large_image). A GLB with joints (harpor.parts.joints) must also hold a valid
+    joint tree; one without is not checked for them. The file is read once, without following a symlink.
+    Returns None for a valid GLB, else the reason.
     """
     try:
         data = tools.read_file(path)
@@ -483,28 +511,17 @@ def check_glb(path):
     if why:
         return f"image too large: {why}"
     try:
-        node_parents(gltf)
+        joint_spec.parents(gltf)
     except Exception as e:
         return f"bad nodes: {e}"
+    try:
+        joints = joint_spec.read_joints(gltf)
+        problems = joint_spec.validate(joints, joint_spec.mesh_nodes(gltf)) if joints else []
+    except Exception as e:
+        return f"bad joints: {e}"
+    if problems:
+        return "bad joints: " + "; ".join(problems[:3])
     return None
-
-
-def node_parents(gltf):
-    """{node index: its parent's index} of a glTF dict. Raises ValueError when nodes form a cycle, which glTF forbids
-    and which would loop every walk up the tree."""
-    nodes = gltf.get("nodes", [])
-    parent = {c: i for i, n in enumerate(nodes) for c in n.get("children", [])}
-    done = set()  # nodes whose walk up ends at a root
-    for i in range(len(nodes)):
-        path, k = {}, i  # the walk up from node i, in order
-        while k is not None and k not in done:
-            if k in path:
-                loop = list(path)[list(path).index(k):] + [k]
-                raise ValueError(f"the glTF nodes form a cycle: {' -> '.join(map(str, loop))}")
-            path[k] = None
-            k = parent.get(k)
-        done.update(path)
-    return parent
 
 
 def box_extents(path):
@@ -519,7 +536,8 @@ def check_size(path, original):
     is more than SIZE_RATIO's upper bound times the original's side, or every side is less than the lower
     bound times it (see SIZE_RATIO: a repair leaves at least one side as it was).
 
-    original is the GLB the agent started from (root/original.glb, a copy of posed.glb). Both are in frame W with glTF axes and in the same units, so their sides compare one to one.
+    original is the GLB the agent started from (root/original.glb, a copy of posed.glb or of the split
+    parts.glb). Both are in frame W with glTF axes and in the same units, so their sides compare one to one.
     A side under 1% of the original's longest is left out: a flat original's thin side says nothing.
     """
     try:
@@ -538,13 +556,21 @@ def check_size(path, original):
     return None
 
 
+def joint_count(glb):
+    """Number of joints in a GLB (harpor.parts.joints); None without a GLB or when they cannot be read."""
+    try:
+        return len(joint_spec.load(glb)[0]) if glb else None
+    except Exception:  # an unreadable GLB; check_glb names the reason
+        return None
+
+
 def original_pick(root):
     """The last of the fallback order: the unchanged original, root/original.glb."""
     return dict(source="fallback_original", glb=Path(root) / "original.glb", verdict="fallback_original",
                 reason="no valid agent output; the unchanged original is returned", limitations=[])
 
 
-def select_deliverable(root):
+def select_deliverable(root, mode=None):
     """Fallback order: finish GLB, newest valid checkpoint, newest valid export, then the unchanged
     original. Returns (pick, rejected).
 
@@ -556,6 +582,7 @@ def select_deliverable(root):
     """
     root = Path(root)
     work = root / "work"
+    mode = mode or session_mode(root)
     events = tools.round_events(root / "control")
     rejected = []
 
@@ -577,8 +604,8 @@ def select_deliverable(root):
         fin = finishes[-1]
         pick = dict(source="finish", verdict=fin.get("verdict"), reason=fin.get("reason"),
                     limitations=fin.get("limitations", []))
-        if pick["verdict"] not in tools.VERDICTS:
-            rejected.append({"from": "finish", "glb": None, "why": f"unknown verdict {pick['verdict']!r}"})
+        if pick["verdict"] not in tools.VERDICTS[mode]:
+            rejected.append({"from": "finish", "glb": None, "why": f"unknown verdict {pick['verdict']!r} for {mode}"})
         elif pick["verdict"] == "unchanged":
             return dict(pick, glb=root / "original.glb"), rejected
         elif valid(fin, "finish"):
@@ -708,17 +735,29 @@ def lidar_mode(root):
     return (m or {}).get("mode", {}).get("effective")
 
 
+def session_mode(root):
+    """The session's mode, "refinement" or "articulation" (control/manifest.json; refinement for an older session)."""
+    return (read_json(Path(root) / "control" / "manifest.json") or {}).get("mode", "refinement")
+
+
 def has_rounds(root):
     """Whether the session runs in rounds: prepare_session(rounds=True) wrote control/rounds.json."""
     return (Path(root) / "control" / "rounds.json").is_file()
 
 
 def next_round(rounds):
-    """The next round's kind, "repair", or None: none after a pass, a scope of "none" (no agent action can help) or
-    MAX_BUILDS builds (paper A.4)."""
+    """The next round's kind, or None. At most MAX_BUILDS builds and 1 replan; a replan is always followed by a
+    build and does not count as one (paper A.3, A.4). None after a pass and after a scope of "none" (no agent action
+    can help); "replan" once after a structural scope (validate.SCOPE, an articulation's), else "repair"."""
     last = rounds[-1]
-    if last["outcome"] == "pass" or last["scope"] == "none" or len(rounds) >= MAX_BUILDS:
+    if last["kind"] == "replan":
+        return "repair"
+    if last["outcome"] == "pass" or last["scope"] == "none":
         return None
+    if sum(r["kind"] != "replan" for r in rounds) >= MAX_BUILDS:
+        return None
+    if last["scope"] == "structural" and all(r["kind"] != "replan" for r in rounds):
+        return "replan"
     return "repair"
 
 
@@ -743,15 +782,16 @@ def start_round(root, n, prompt):
 
 
 def run_round(root, cmd, env, blender, sock_dir, n, kind, prompt, watchdog):
-    """Run round n, of kind build or repair, and return run_agent's record. Round 1 runs in the
+    """Run round n, of kind build, repair or replan, and return run_agent's record. Round 1 runs in the
     prepared session; a later one begins with start_round and prompt. The round_start event makes every
-    round-scoped reader (tools.round_events) start here. The round has a tool server of its own, since
-    stop() is final. A build takes watchdog's budget_s, a repair REPAIR_BUDGET_S."""
+    round-scoped reader (tools.round_events) start here, and in a replan the helpers refuse every call
+    (tools.round_info). The round has a tool server of its own, since stop() is final. A build takes watchdog's
+    budget_s, a repair or a replan ROUND_BUDGET_S."""
     root = Path(root)
     if n > 1:
         start_round(root, n, prompt)
     tools.log_event(root / "control", "round_start", round=n, kind=kind)
-    budget_s = watchdog.get("budget_s", BUDGET_S) if kind == "build" else REPAIR_BUDGET_S
+    budget_s = watchdog.get("budget_s", BUDGET_S) if kind == "build" else ROUND_BUDGET_S[kind]
     server = ToolServer(Path(sock_dir) / "tools.sock", root / "work", root / "control", blender).start()
     try:
         return run_agent(root, cmd, env, **{**watchdog, "budget_s": budget_s})
@@ -761,7 +801,7 @@ def run_round(root, cmd, env, blender, sock_dir, n, kind, prompt, watchdog):
 
 def _host_step(errors, fn, *args, **kw):
     """fn(*args, **kw), or None after its failure went to errors. A step after a round reads files that the
-    agent made, so a string SystemExit (tools.real_dir) and any Exception are caught; an
+    agent made, so a string SystemExit (tools.real_dir, tools.glb_joints) and any Exception are caught; an
     integer SystemExit, such as Cancel's sys.exit(143) (tools._on_sigterm), goes on."""
     try:
         return fn(*args, **kw)
@@ -781,9 +821,10 @@ def store_candidate(root, n, kind, pick):
     sha256, source, agent_verdict, reason, limitations, report}, whose report (the round's) check_round adds. The
     GLB is read once, and every later step reads the copy. Each round gets its own version, also with the bytes of
     an earlier one, so that each keeps its own verdict. Returns the record, or None for fallback_original, which is
-    no agent's GLB. An unchanged pick is stored: its GLB is root/original.glb, which the host's check may pass."""
+    no agent's GLB, and for an articulation's unchanged pick, whose root/original.glb holds no joints. A refinement's
+    unchanged pick is stored: its GLB is root/original.glb, which the host's check may pass."""
     root = Path(root)
-    if pick["source"] == "fallback_original":
+    if pick["source"] == "fallback_original" or (pick["verdict"] == "unchanged" and session_mode(root) != "refinement"):
         return None
     data = tools.read_file(pick["glb"])
     folder = root / "control" / "candidates"
@@ -846,19 +887,32 @@ def check_checkpoints(root, n, kind, errors, rejected):
 
 def check_round(root, n, kind):
     """The end of build or repair round n: the round's pick (select_deliverable on its events), stored as a
-    candidate (store_candidate), the host's check of the stored copy (validate.check) and
-    validate.round_report of them. A copy of the report goes to work/evidence/round_NN.json for the next round's
-    agent, and then into the candidate's record. A step that fails is a validation_error of the round (_host_step).
-    When the LiDAR check finds the round's finish demonstrably worse, its checkpoints are checked as well
-    (check_checkpoints). Returns {pick, rejected, version, sha256, report}; pick is None when select_deliverable
-    failed, and version when nothing was stored."""
+    candidate (store_candidate), the host's check of the stored copy (validate.check, which for an articulation pins
+    the references of control/ranges.json), the judge of an articulation (harpor.agent.physics_review: check, then
+    apply, which never turns a numerical failure into a pass) and validate.round_report of them. An articulation's
+    unchanged pick is not stored, and its check is of root/original.glb, whose joint_missing tells the next agent what
+    is open. A copy of the report goes to work/evidence/round_NN.json for the next round's agent, and then into the
+    candidate's record. A step that fails is a validation_error of the round (_host_step). When the LiDAR check finds
+    the round's finish demonstrably worse, its checkpoints are checked as well (check_checkpoints). Returns {pick,
+    rejected, version, sha256, report}; pick is None when select_deliverable failed, and version when nothing was
+    stored."""
     root = Path(root)
     control, errors, report = root / "control", [], None
-    pick, rejected = _host_step(errors, select_deliverable, root) or (None, [])
+    mode = session_mode(root)
+    pick, rejected = _host_step(errors, select_deliverable, root, mode) or (None, [])
     cand = pick and _host_step(errors, store_candidate, root, n, kind, pick)
     glb = root / cand["glb"] if cand else None
+    if pick and pick["verdict"] == "unchanged":  # root/original.glb, the host's own copy
+        glb = pick["glb"]
     if glb:
-        report = _host_step(errors, validate.check, glb, control, root / "original.glb")
+        report = _host_step(errors, validate.check, glb, control, root / "original.glb",
+                            pin_ranges=mode == "articulation")
+        from harpor.agent import physics_review
+
+        if report is not None and physics_review.enabled(control):
+            judgment = _host_step(errors, physics_review.check, root, glb, report)
+            if judgment is not None:
+                report = physics_review.apply(report, judgment)
     folder = _host_step(errors, tools.real_dir, root / "work", "evidence")
     final = validate.round_report(control, report, pick, errors)
     if folder is not None and not _written(errors, folder / f"round_{n:02d}.json", final):
@@ -871,11 +925,14 @@ def check_round(root, n, kind):
             "sha256": cand["sha256"] if cand else final["sha256"], "report": final}
 
 
-def round_record(root, n, kind, run, end):
+def round_record(root, n, kind, run, end=None):
     """A round of result.json: round, kind, budget_s, exit and wall_s, and from end (check_round's) its candidate
     {version (in control/candidates, None when nothing was stored), source, verdict, glb (where the round left it),
     sha256}, or None without a pick, outcome, scope and findings, each with only FINDING_KEYS, so that no finding's
-    why reaches result.json."""
+    why reaches result.json. A replan has no end: no candidate, outcome or scope, and no findings."""
+    if end is None:
+        return {"round": n, "kind": kind, "budget_s": run["budget_s"], "exit": run["exit"], "wall_s": run["wall_s"],
+                "candidate": None, "outcome": None, "scope": None, "findings": []}
     pick, report = end["pick"], end["report"]
     candidate = pick and {"version": end["version"], "source": pick["source"], "verdict": pick["verdict"],
                           "glb": os.path.relpath(pick["glb"], root), "sha256": end["sha256"]}
@@ -890,10 +947,26 @@ def stored_candidates(root):
     return [r for r in recs if isinstance(r, dict)]
 
 
+def _records(root, cand):
+    """The records of a stored candidate's report; every requirement unassessed when its check did not end."""
+    return ((cand.get("report") or {}).get("records") or
+            [validate.record(r) for r in validate.requirements(Path(root) / "control")])
+
+
 def passed(cand):
     """Whether a stored candidate's round passed the host's check, with a report of the candidate's own bytes."""
     report = cand.get("report") or {}
     return report.get("sha256") == cand["sha256"] and report.get("outcome") == "pass"
+
+
+def passing(cand):
+    """The required found requirements that pass in a stored candidate's report with a trajectory of at least
+    validate.MIN_STATES states (paper A.6), none when the report is of other bytes than the candidate's."""
+    report = cand.get("report") or {}
+    if report.get("sha256") != cand["sha256"]:
+        return 0
+    return sum(r["required"] and bool(r["target"]) and r["outcome"] == "pass"
+               and r["measured"].get("states", 0) >= validate.MIN_STATES for r in report.get("records") or [])
 
 
 def rank(cand):
@@ -903,7 +976,7 @@ def rank(cand):
     report = cand.get("report") or {}
     mine = report if report.get("sha256") == cand["sha256"] else None
     resolved, gain = lidar_geometry.rank_terms(mine)
-    return (passed(cand), resolved, gain, cand["source"] != "export", cand["version"])
+    return (passed(cand), passing(cand), resolved, gain, cand["source"] != "export", cand["version"])
 
 
 def eligibility(root, cand):
@@ -940,16 +1013,19 @@ def ranking(root):
 
 def best_candidate(root):
     """The best stored candidate so far (ranking) where the agent can reach it, for prompts.round_prompt: {glb (where
-    its round left it, relative to work/), round, passed}, or None. An unchanged pick was left at root/original.glb,
-    which the agent's container does not see, so its glb is the agent's copy of the same bytes,
-    work/original/original.glb."""
+    its round left it, relative to work/), round, passed, and for an articulation passing and required (the required
+    requirements that pass, of how many)}, or None. An unchanged pick was left at root/original.glb, which the agent's
+    container does not see, so its glb is the agent's copy of the same bytes, work/original/original.glb."""
     root = Path(root)
     ranked, _ = ranking(root)
     if not ranked:
         return None
     best = ranked[0]
     glb = "original/original.glb" if best["from"] == "original.glb" else os.path.relpath(root / best["from"], root / "work")
-    return {"glb": glb, "round": best["round"], "passed": passed(best)}
+    out = {"glb": glb, "round": best["round"], "passed": passed(best)}
+    if session_mode(root) == "articulation":
+        out.update(passing=passing(best), required=sum(r["required"] and bool(r["target"]) for r in _records(root, best)))
+    return out
 
 
 def why_first(ranked):
@@ -961,22 +1037,32 @@ def why_first(ranked):
     return f"first of {len(ranked)} eligible candidates; it beats v{ranked[1]['version']:02d} on {RANK[i]}"
 
 
-def review_note(cand):
+def _finding_line(f):
+    where = ", ".join(f"{k} {f[k]}" for k in ("requirement", "link") if f.get(k))
+    return f"{f['code']}: {where}" if where else f["code"]
+
+
+def review_note(root, cand):
     """The reason and limitations of a stored candidate delivered as needs_review, written by the host: the reason
-    names the codes of the findings that count; the limitations are the first of those findings (validate.ranked, at
-    most tools.MAX_LIMITATIONS), by code. Neither holds the agent's text."""
+    names the required requirements that do not pass, with their outcome, and the codes of the findings that count;
+    the limitations are the first of those findings (validate.ranked, at most tools.MAX_LIMITATIONS), by code,
+    requirement and link. Neither holds the agent's text."""
     report = cand.get("report") or {}
+    records = _records(root, cand)
+    unmet = [f"{r['requirement']} {r['outcome']}" for r in records if r["required"] and r["target"] and r["outcome"] != "pass"]
     found = [f for f in validate.ranked(report.get("findings") or []) if validate.counts(f)]
     codes = list(dict.fromkeys(f["code"] for f in found))
     reason = (f"the host's check of candidate v{cand['version']:02d} (round {cand['round']}) did not pass"
+              + ((": " + (f"requirements not met: {', '.join(unmet)}" if unmet else "every required requirement passes"))
+                 if records else "")
               + (f"; open: {', '.join(codes)}" if codes else ""))
-    return {"reason": reason, "limitations": codes[:tools.MAX_LIMITATIONS]}
+    return {"reason": reason, "limitations": list(dict.fromkeys(map(_finding_line, found)))[:tools.MAX_LIMITATIONS]}
 
 
 def select_candidate(root, last=None):
-    """The deliverable of a session with rounds (paper A.6): the best eligible stored candidate (ranking). When its
-    round passed, which needs the agent's complete or unchanged too, it keeps the agent's verdict, reason and
-    limitations; else it is needs_review with the host's (review_note). source keeps the
+    """The deliverable of a session with rounds (paper A.6): the best eligible stored candidate (ranking). Its
+    verdict is articulated only when its round passed, which needs the agent's articulated too, and it keeps the
+    agent's reason and limitations; else it is needs_review with the host's (review_note). source keeps the
     candidate's value and glb is its copy in control/candidates, so harpor.webapp.steps.agent_glb finds it in the
     session folder as before. Without an eligible candidate it is the unchanged original as fallback_original, the
     paper's static fallback, unless last, the pick of the last build or repair, has the verdict unchanged, which is
@@ -984,7 +1070,7 @@ def select_candidate(root, last=None):
 
     Returns (pick, chosen, selected): pick as select_deliverable's, chosen the stored candidate's record or None,
     and selected the choice for control/evidence.json: {version, verdict, why, rank [{version, rank}] best first,
-    ineligible (ranking's others)}."""
+    ineligible (ranking's others), unresolved (the requirements that do not pass)}."""
     root = Path(root)
     ranked, others = ranking(root)
     order = [{"version": c["version"], "rank": list(rank(c))} for c in ranked]
@@ -995,16 +1081,19 @@ def select_candidate(root, last=None):
             pick["reason"] = (f"the unchanged original is returned: the host's LiDAR check found {len(worse)} stored "
                               "candidate(s) worse than the original on reserved returns")
         selected = {"version": None, "verdict": pick["verdict"], "rank": order, "ineligible": others,
-                    "why": "no stored candidate is eligible" if others else "no build or repair handed off a GLB"}
+                    "why": "no stored candidate is eligible" if others else "no build or repair handed off a GLB",
+                    "unresolved": [r["id"] for r in validate.requirements(root / "control")]}
         return pick, None, selected
     best = ranked[0]
     pick = dict(source=best["source"], glb=root / best["glb"])
-    if passed(best):
-        pick.update(verdict=best["agent_verdict"], reason=best["reason"], limitations=best["limitations"])
+    if rank(best)[0]:
+        verdict = "articulated" if session_mode(root) == "articulation" else best["agent_verdict"]
+        pick.update(verdict=verdict, reason=best["reason"], limitations=best["limitations"])
     else:
-        pick.update(verdict="needs_review", **review_note(best))
+        pick.update(verdict="needs_review", **review_note(root, best))
     selected = {"version": best["version"], "verdict": pick["verdict"], "why": why_first(ranked), "rank": order,
-                "ineligible": others}
+                "ineligible": others, "unresolved": [r["requirement"] for r in _records(root, best)
+                                                     if r["outcome"] != "pass"]}
     return pick, best, selected
 
 
@@ -1018,10 +1107,12 @@ def candidate_summary(chosen, selected):
 
 
 def run_rounds(root, cmd, env, blender, sock_dir, watchdog):
-    """The rounds of a session with rounds (has_rounds; paper A.3, A.4): the build, then while
-    next_round says so a repair, each a new agent with a prompt (prompts.round_prompt, then
-    prompts.GUIDANCE) that carries the feedback of the last check and the best stored candidate
-    (best_candidate). Each build or repair ends with check_round, and every round with control/evidence.json (harpor.agent.evidence), so a
+    """The rounds of a session with rounds (has_rounds; paper A.3, A.4): the build, then while next_round says so a
+    repair or, for an articulation, a replan, each a new agent with a prompt (prompts.round_prompt, then, but for a
+    replan, prompts.GUIDANCE, and the judge's physics_review.GUIDANCE when it runs) that carries the feedback of the last
+    check and the best stored candidate (best_candidate); only the repair right after a replan is told to follow its
+    /work/plan.md, which a later one would take for a plan of its own check. Each build or repair ends with
+    check_round, and every round with control/evidence.json (harpor.agent.evidence), so a
     session that stops keeps the evidence of the rounds that ran.
 
     A failure of the loop itself ends the loop but keeps the rounds that ran, since root/result.json is written
@@ -1029,19 +1120,26 @@ def run_rounds(root, cmd, env, blender, sock_dir, watchdog):
     SystemExit such as Cancel's always is. Returns (runs, rounds, ends): run_agent's records, result.json's
     rounds and check_round's {n: end}."""
     root = Path(root)
-    runs, rounds, ends, kind, prompt = [], [], {}, "build", None
+    runs, rounds, ends, kind, prompt, last = [], [], {}, "build", None, None
+    mode = session_mode(root)
     try:
         while kind:
             n = len(runs) + 1
             runs.append(run_round(root, cmd, env, blender, sock_dir, n, kind, prompt, watchdog))
-            ends[n] = check_round(root, n, kind)
-            rounds.append(round_record(root, n, kind, runs[-1], ends[n]))
+            if kind != "replan":
+                ends[n], last = check_round(root, n, kind), n
+            rounds.append(round_record(root, n, kind, runs[-1], ends.get(n)))
             evidence.write(root, rounds, stored_candidates(root))
             kind = next_round(rounds)
             if kind:
-                prompt = prompts.round_prompt(REPAIR_BUDGET_S, validate.feedback(ends[n]["report"]),
-                                              best_candidate(root), f"evidence/round_{n:02d}.json",
-                                              lidar_mode(root)) + prompts.GUIDANCE
+                from harpor.agent.physics_review import GUIDANCE as JUDGE, enabled
+
+                prompt = prompts.round_prompt(ROUND_BUDGET_S[kind], validate.feedback(ends[last]["report"]),
+                                              best_candidate(root), f"evidence/round_{last:02d}.json",
+                                              lidar_mode(root), kind=kind, planned=rounds[-1]["kind"] == "replan",
+                                              mode=mode)
+                # A planning round only writes plan.md and leaves candidate.blend as it is: GUIDANCE asks for repairs.
+                prompt += (prompts.GUIDANCE if kind != "replan" else "") + (JUDGE if enabled(root / "control") else "")
     except SystemExit as e:
         if not isinstance(e.code, str) or not runs:
             raise
@@ -1067,32 +1165,51 @@ def round_logs(root, agent):
     return [*sorted(session.glob(f"rounds/[0-9][0-9]/{name}")), session / name]
 
 
+def requirement_counts(root, report):
+    """{pass, fail, inconclusive, unassessed}: the outcomes of the requirements in a round's report; without one
+    every requirement of control/parts.json is unassessed."""
+    outcomes = ([r["outcome"] for r in report["records"]] if report else
+                ["unassessed"] * len(validate.requirements(Path(root) / "control")))
+    return {k: outcomes.count(k) for k in OUTCOMES}
+
+
+def reduced_requirements(report):
+    """[{requirement, link, span, target, share}] of the requirements that a round's report met with less than
+    their span target (validate.reduced): the part list's range is graded, and these are shown with the result."""
+    return [{"requirement": r["requirement"], "link": r["target"][0], **r["measured"]["reduced"]}
+            for r in (report or {}).get("records", []) if r["outcome"] == "pass" and r["measured"].get("reduced")]
+
+
 def run_session(root, cmd, env=None, *, blender, sock_dir, **watchdog):
     """Run one prepared session and write root/result.json.
 
     The tool server listens on sock_dir/tools.sock while the agent runs and is stopped, with any
     running helper, before the deliverable is picked. blender: the argv prefix that runs Blender for
-    the helpers. watchdog: keyword arguments of run_agent. The result adds surface, the deliverable's
-    harpor.agent.surface report against root/original.glb, which only reports: it never blocks, and a
-    comparison that fails is recorded as {"error": ...}.
+    the helpers. watchdog: keyword arguments of run_agent. A refinement result adds surface, the
+    deliverable's harpor.agent.surface report against root/original.glb, which only reports: it never
+    blocks, and a comparison that fails is recorded as {"error": ...}.
 
     A session with rounds (has_rounds, run_rounds) delivers the best of its stored candidates
-    (select_candidate), whose choice goes to control/evidence.json too. Its result adds rounds and candidate
-    (candidate_summary). rejected holds what each round's select_deliverable rejected and the stored candidates
-    that are not eligible. exit, returncode and cli_exit are the last round's; timings, the usage of a claude
-    agent and network_commands cover every round.
+    (select_candidate), whose choice goes to control/evidence.json too. Its result adds rounds, candidate
+    (candidate_summary), requirements (the outcome counts of that candidate's check, or without one of the
+    last round's) and surface (that check's). rejected holds what each round's select_deliverable rejected and
+    the stored candidates that are not eligible. exit, returncode and cli_exit are the last round's; timings,
+    the usage of a claude agent and network_commands cover every round. An articulation result adds
+    simulations, the simulate runs that gave a report.
     """
     root = Path(root)
     work = root / "work"
+    mode = session_mode(root)
     info = agent_info(root)
     candidate = build_candidate(root, blender)
     previews = make_previews(root, blender)
-    rounds = None
+    rounds, report = None, None
     if has_rounds(root):
         runs, rounds, ends = run_rounds(root, cmd, env, blender, sock_dir, watchdog)
         end = ends[max(ends)] if ends else None
         pick, chosen, selected = select_candidate(root, end and end["pick"])
         evidence.write(root, rounds, stored_candidates(root), selected)
+        report = chosen["report"] if chosen else end and end["report"]
         rejected = [*(x for n in sorted(ends) for x in ends[n]["rejected"]), *selected["ineligible"]]
     else:
         server = ToolServer(Path(sock_dir) / "tools.sock", work, root / "control", blender).start()
@@ -1100,24 +1217,32 @@ def run_session(root, cmd, env=None, *, blender, sock_dir, **watchdog):
             runs = [run_agent(root, cmd, env, **watchdog)]
         finally:
             server.stop()
-        pick, rejected = select_deliverable(root)
+        pick, rejected = select_deliverable(root, mode)
     glb, last = pick.pop("glb"), runs[-1]
     logs, events = round_logs(root, info["agent"]), tools.read_events(root / "control")
     result = {
-        "agent": info["agent"], "model": info["model"], "effort": info["effort"], **pick,
+        "mode": mode, "agent": info["agent"], "model": info["model"], "effort": info["effort"], **pick,
         "glb": os.path.relpath(glb, root) if glb else None,
         "sha256": tools.sha256(glb) if glb else None,
         "exit": last["exit"], "returncode": last["returncode"], "cli_exit": cli_exit(last["returncode"], info["agent"]),
         "timings": total_timings(runs),
         "counts": {k: sum(e.get("event") == ev and e.get("ok", True) for e in events)
-                   for k, ev in (("exports", "export_done"), ("reviews", "review"), ("checkpoints", "checkpoint"))},
+                   for k, ev in (("exports", "export_done"), ("reviews", "review"), ("checkpoints", "checkpoint"),
+                                 *((("joints", "joint"), ("parts_added", "part"), ("faces_moved", "faces_moved"),
+                                    ("articulation_reviews", "review_articulation")) if mode == "articulation" else ()))},
         "rejected": rejected,
         "candidate_built": candidate,
         "previews_built": previews,
         "network_commands": network_commands(*logs),
     }
+    if mode == "articulation":  # counts.joints counts set_joint changes; this is what the deliverable holds
+        result["joints_delivered"] = joint_count(glb)
+        result["simulations"] = sum(e.get("event") == "simulate_done" and bool(e.get("ok")) for e in events)
     if rounds is not None:
         result.update(rounds=rounds, candidate=candidate_summary(chosen, selected))
+        if mode == "articulation":
+            result.update(requirements=requirement_counts(root, report), reduced=reduced_requirements(report),
+                          judge=(report or {}).get("physics_review"))
     result["surface"] = surface.compare(glb, root / "original.glb")
     lid = lidar_geometry.manifest(root / "control")
     if lid is not None:  # the requested and the effective LiDAR geometry mode, and why it is unavailable

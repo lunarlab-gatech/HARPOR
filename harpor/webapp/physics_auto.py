@@ -6,13 +6,17 @@ agent, unless it was skipped):
     python -m harpor.webapp.physics_auto align --job J
 
 align takes the GLB for physics (steps.next_glb: the agent's delivery, or run/posed.glb when the
-agent was skipped or delivered nothing usable; pick_glb also refuses a delivery whose size is not
-that of posed.glb, which the agent started from) and runs harpor.physics.align on it with --up-near
-at the up hint. It writes J/physics/up.json {hint, info, glb, glb_rule} and J/physics/aligned.glb with aligned.json. Then it moves the materials that VoMP predicted
-on the canonical mesh onto the aligned GLB (harpor.physics.material_transfer.transfer_job), which
-writes J/physics/summary.json with the mass and inertia of the final geometry, and J/physics/voxels.npz.
-It deletes J/physics/summary.json first, since the mass and inertia of an earlier mesh no longer fit.
-The estimate stage (harpor.webapp.estimate_step) then adds the friction to the new summary.
+agent was skipped or delivered nothing usable, run/parts.glb for an articulated job; pick_glb also
+refuses a delivery whose size is not that of the GLB the agent started from) and runs
+harpor.physics.align on it with --up-near at the up hint. It writes J/physics/up.json {hint, info, glb,
+glb_rule} and J/physics/aligned.glb with aligned.json; the joints of an articulated GLB go from frame W to S
+there. For an articulated job (job.json "articulated") it adds --links-out J/physics/links: one GLB per link.
+Then it moves the materials that VoMP predicted on the canonical mesh onto the aligned GLB
+(harpor.physics.material_transfer.transfer_job), which writes J/physics/summary.json with the mass and inertia
+of the final geometry, and J/physics/voxels.npz, or for an articulated job each link's voxels in
+J/physics/vomp/<link>/ and the links in the summary. It deletes J/physics/summary.json first, since the mass and
+inertia of an earlier mesh no longer fit. The estimate stage (harpor.webapp.estimate_step) then adds the friction
+to the new summary.
 
 The up hint (up_hint()) is the normal of the support plane under the object in view 0's DA3
 pointmap: a RANSAC plane fit to the confident points in a band around the mask and below its
@@ -135,10 +139,11 @@ def sim_name(prompt):
 
 
 def pick_glb(job_dir):
-    """(path, why) of the GLB for physics, by steps.next_glb: the agent's delivery, else run/posed.glb.
+    """(path, why) of the GLB for physics, by steps.next_glb: the agent's delivery, else run/parts.glb (an
+    articulated job) or run/posed.glb.
 
-    The agent started from posed.glb. Its delivery is used only when it keeps that GLB's size
-    (controller.check_size); else physics takes posed.glb, and why gives the reason.
+    The agent started from that other GLB (agent_step.mode). Its delivery is used only when it keeps that
+    GLB's size (controller.check_size); else physics takes that GLB, and why gives the reason.
     """
     from harpor.agent import controller
     from harpor.webapp import steps
@@ -148,7 +153,9 @@ def pick_glb(job_dir):
     f = job_dir / "agent" / "result.json"
     r = json.loads(f.read_text()) if f.is_file() else {}
     if glb == steps.agent_glb(job_dir):
-        start = job_dir / "run" / "posed.glb"
+        jf, parts = job_dir / "job.json", job_dir / "run" / "parts.glb"
+        job = json.loads(jf.read_text()) if jf.is_file() else {}
+        start = parts if steps.articulated(job) and parts.is_file() else job_dir / "run" / "posed.glb"
         bad = controller.check_size(glb, start)
         if bad:
             return start, f"the agent's {r.get('source')} GLB is not used: {bad}"
@@ -159,8 +166,11 @@ def pick_glb(job_dir):
 
 def align_job(job_dir):
     from harpor.physics import align
+    from harpor.webapp import steps
 
     job_dir = Path(job_dir)
+    f = job_dir / "job.json"
+    links = steps.articulated(json.loads(f.read_text()) if f.is_file() else {})
     glb, rule = pick_glb(job_dir)
     if not glb.exists():
         raise SystemExit(f"{glb} is missing; run the sam3d and place stages first")
@@ -172,7 +182,8 @@ def align_job(job_dir):
     print(f"GLB: {glb} ({rule}); up hint {up['hint']} from the {info['source']}"
           + (f" ({info['reason']})" if "reason" in info else ""))
     # --up-near=... in one argument: argparse takes "-0.1,..." after a space for an option.
-    align.main(["--glb", str(glb), "--out", str(out / "aligned.glb"), "--up-near=" + ",".join(map(str, up["hint"]))])
+    align.main(["--glb", str(glb), "--out", str(out / "aligned.glb"), "--up-near=" + ",".join(map(str, up["hint"])),
+                *(["--links-out", str(out / "links")] if links else [])])
 
 
 def main(argv=None):

@@ -6,9 +6,10 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 
-from harpor.agent import controller, tools
+from harpor.agent import controller, tools, vlm
+from harpor.parts import geometry, propose, vote
 from harpor.physics import estimate, material_transfer
-from harpor.stage_a import lidar_scale
+from harpor.stage_a import lidar_scale, part_masks
 from harpor.webapp import agent_step, jobs, site, steps, turntable, video, views
 from harpor.webapp import lidar as lidar_stage
 
@@ -16,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "harpor" / "webapp" / "static"
 HELP = STATIC / "help.html"
 # The sections in order. The ids are stable: the app's Help links point to them, and the public page keeps them.
-SECTIONS = ("about", "capture", "add-job", "status", "topics", "settings", "review", "agent", "lidar",
-            "inputs", "results", "physics", "downloads", "demos", "retry", "troubleshooting")
+SECTIONS = ("about", "capture", "add-job", "status", "topics", "settings", "review", "parts", "agent", "lidar",
+            "inputs", "results", "joints", "physics", "downloads", "demos", "retry", "troubleshooting")
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 
 
@@ -91,7 +92,10 @@ def test_help_page_holds_the_method_numbers():
     text = sections(page)
     num = lambda x: f"{x:g}"  # noqa: E731
     usd = lambda x: f"${x:.2f}".removesuffix(".00")  # noqa: E731  4.0 -> $4, 0.2 -> $0.20
-    iou = num(steps.MIN_IOU)
+    iou, small = num(steps.MIN_IOU), f"{vote.MIN_AREA:.1%}"
+    score = num(inspect.signature(part_masks.run).parameters["threshold"].default)
+    seam_lines = inspect.signature(geometry.seams).parameters["max_lines"].default
+    levels = ", ".join(steps.EFFORTS[:-1]) + " or " + steps.EFFORTS[-1]  # "low, medium, high, xhigh or max"
     f_lo, f_hi = (f"{x:g}" for x in estimate.FRICTION_RANGE)
     # The voxels of the final mesh that hold VoMP's materials. "64³" is VoMP's own grid (vomp_run.py).
     grid = inspect.signature(material_transfer.occupied_voxels).parameters["resolution"].default
@@ -115,19 +119,35 @@ def test_help_page_holds_the_method_numbers():
              "add-job": [f"up to {upload[1]} GB"],
              "status": [*steps.NAMES, "one at a time", "Predicts the object's materials with VoMP",
                         "transfers materials to recompute mass and inertia", "The job's model estimates the friction",
-                        "The agent and estimate stages use the API key"],
+                        "The agent and estimate stages use the API key", "So does the propose stage",
+                        "turned off: rigid object", "Part list waiting", "part list, LiDAR failure", "agent sets the joints"],
              "settings": [f"within {snap_s} s", f"{nviews[1]} to {nviews[2]}", "view 0", "Make a 360 video",
-                          "estimates the friction",
+                          "estimates the friction", "Effort", "Default", "Articulated object (has moving parts)",
+                          "Part list", "Skip the split",
                           f"{turntable.FRAMES / turntable.FPS:g} s", f"{turntable.ELEVATION_DEG}°"],
+             "parts": [f"at least {score}", f"less than {small}", "not found", "still have a part",
+                       "outside the object", "union", "welds them into one body", "propose stage", "parts stage",
+                       *propose.JOINTS, "VLM, then I check", "I type them", "whatever Review views before building says",
+                       "It pauses for the part list",
+                       "only choice", f"1 to {propose.MAX_PARTS} parts", f"at most {propose.MAX_NAME} characters",
+                       f"A count is 1 to {propose.MAX_COUNT}", "Parts, one per line", "Undo edits",
+                       "keeps its axis hint", "Back to part list", "without asking the VLM again", "Skip the split",
+                       "needs an agent", "every part but the base"],
              "review": [f"under {views.MIN_AREA:.0%} of the image", f"below {num(views.MIN_CONSISTENCY)}",
                         f"closer than {num(views.MIN_SPACING_DEG)}°", "over a third"],
-             "agent": [f"{num(agent_step.BUDGET_S)} s to edit", f"up to {num(tools.MAX_EXCLUDED_S)} s",
+             "agent": [f"{num(agent_step.BUDGET_S)} s to edit", f"{num(agent_step.BUDGET_S)} s to set the joints",
+                       f"up to {num(tools.MAX_EXCLUDED_S)} s",
                        f"{num(controller.REPAIR_BUDGET_S)} s for a repair", f"up to {controller.MAX_BUILDS - 1} repairs",
-                       "Rounds", "needs review",
+                       f"{num(controller.ROUND_BUDGET_S['replan'])} s to plan", "replan",
+                       "Rounds", "needs review", "Requirements", "Requirement r1", *controller.OUTCOMES, "not split off",
+                       "cut out by the agent", "clear from", "reduced", "not required", "Judge", "never pass",
+                       "Joint changes", "unchanged (no joints)", "the split parts", levels,
+                       f"{vlm.EFFORT} for the part list", "Default leaves each its own",
+                       "the agent, the part list, the friction estimate and the judge", "always runs at xhigh",
                        "Surface retained", "report only",
                        f"{controller.CLAUDE_EFFORT} effort", f"{agent_step.EFFORT['fable']} effort", "Claude Fable 5.2",
                        "30 days", f"below {iou}", "skipped", *prices, "A ? means",
-                       "refusal fallback", f"at most {tools.MAX_LIMITATIONS}", *tools.VERDICTS, "fallback_original", "checkpoint", "export", "API key",
+                       "refusal fallback", f"at most {tools.MAX_LIMITATIONS}", *{v for vs in tools.VERDICTS.values() for v in vs}, "fallback_original", "checkpoint", "export", "API key",
                        "can reach the network", "no network access", "sk-ant-", "forgets the key", "key field",
                        "letters, digits, - and _", "VoMP's mass and materials, but no friction"],
              "lidar": ["median", "before MV-SAM3D", "Without LiDAR", f"under {L.MIN_POINTS} points",
@@ -144,7 +164,11 @@ def test_help_page_holds_the_method_numbers():
                         "Turn the box off to see the whole scan", "read the object's dots and the median",
                         "outside the mask"],
              "results": [f"Below {iou}", "view 0's camera frame", "aligned.glb", "larger than", "mean over the views",
-                         "360 video", "reduced motion"],
+                         "360 video", "reduced motion", "Split parts", "Parts with joints", "Agent result, no joints",
+                         "off (parts welded into one body)", "Parts not split off", "Part masks"],
+             "joints": ["A ? means", "With 0", "nearest part above it", "fixed to the world", "one rigid body",
+                        "1 (no joints, one rigid body)", "none (welded to X)", "in degrees", "in cm", "Links", "Base",
+                        "Joint of a part"],
              "physics": ["64³", "nearest predicted voxel", "VoMP does not run again after the agent",
                          "VoMP does not predict friction", f"up to {estimate.MAX_VIEWS} of the job's photos",
                          "view 0 first", "same API key", "the size of the mesh", "outer surface",
@@ -157,9 +181,12 @@ def test_help_page_holds_the_method_numbers():
                          "the surface material that the model named", "No partner surface",
                          "every collision surface and on the floor", "MuJoCo and USD", "The URDF holds no friction",
                          "has no Friction row", "medians of VoMP's prediction",
-                         "No object has been weighed", "likely too narrow"],
+                         "No object has been weighed", "likely too narrow", "VoMP also runs once, on the whole object",
+                         "one body per link", "Link masses", "(from hulls)", "median density", "Mass note"],
              "downloads": ["(package)", "API key", "the agent's result when the key was found in it",
-                           "cameras' mean up", "one link", "view 0's camera frame",
+                           "cameras' mean up", "one link", "one link per part", "the welded parts",
+                           "each link's numbers", "the outcome of each requirement", f"up to {seam_lines} fitted lines",
+                           "view 0's camera frame",
                            "mask IoU", "ok is false", "When the agent is not None", "It holds no friction",
                            "5th to 95th percentile",
                            "The align stage writes it", "The estimate stage adds the friction",
@@ -172,7 +199,7 @@ def test_help_page_holds_the_method_numbers():
                            f"{turntable.FPS} fps", f"{turntable.FRAMES / turntable.FPS:g} s"],
              "demos": ["gallery", "All demos", "Back button", "Coming soon", "360 video", "muted and looping", "3D view",
                        "aligned.glb", "<demo>_<name>"],
-             "retry": ["first stage that is not done", "replaces the results", "Retry from turntable",
+             "retry": ["first stage that is not done", "replaces the results", "Retry from turntable", "Back to part list",
                        "A Retry that runs the align stage again starts from vomp when the job has no VoMP output"],
              "troubleshooting": [f"{steps.OPTIONAL['turntable']}: …", "Retry from turntable"]}
     assert set(facts) <= set(text), set(facts) - set(text)
@@ -195,15 +222,48 @@ def test_help_page_gives_the_rank_and_the_time_off_the_clock():
     """The agent section names what the job's pick of the stored GLBs compares, in controller.RANK's order, and the
     helpers whose time does not count (tools.OFF_CLOCK), with the cap that holds in each round."""
     text = sections(HELP.read_text())["agent"]
-    words = {"round outcome pass": "a mesh whose check passed wins",
+    words = {"round outcome pass": "a GLB whose check passed wins",
+             "required requirements passing": "meets the most requirements",
              "LiDAR regions resolved": "fixed more of the LiDAR regions", "LiDAR gain": "larger LiDAR gain",
              "source not an export": "did not come from an export", "version": "then the later one"}
     assert tuple(words) == controller.RANK
     at = [text.index(w) for w in words.values()]
     assert at == sorted(at), at
     clock = re.search(r"Time spent [^.]*\.", text)[0]
-    assert set(tools.OFF_CLOCK) == {"export"} and "exporting GLBs" in clock
+    assert set(tools.OFF_CLOCK) == {"export", "simulate"} and "exporting GLBs" in clock and "simulate helper" in clock
     assert clock.endswith(f"up to {tools.MAX_EXCLUDED_S:g} s in each round.")
+
+
+def test_help_page_names_every_setting_and_every_result_row():
+    """Every setting of the start form is named in the help page's Settings, Parts or LiDAR section: each legend, each
+    radio choice, each check box and each labelled field of index.html's #startform, and each effort level. Every row
+    label of the Results tab's facts (app.js renderResults and roundRows) is a term of the help page, and so is the
+    start of each label that app.js builds ("Joint of door", "Requirement r1")."""
+    index = (STATIC / "index.html").read_text()
+    form = re.search(r'<form id="startform".*?</form>', index, re.S)[0]
+    tag = lambda t: " ".join(html.unescape(re.sub(r"<[^>]+>", " ", t)).split())  # noqa: E731
+    names = [tag(x) for x in re.findall(r"<legend>(.*?)</legend>", form, re.S)]
+    names += [tag(x) for x in re.findall(r'<label><input type="radio"[^>]*>(.*?)</label>', form, re.S)]
+    names += [tag(x).split(" (")[0] for x in re.findall(r'<label class="check"[^>]*><input[^>]*>(.*?)</label>', form, re.S)]
+    names += [tag(x) for x in re.findall(r'<label for="\w+">(.*?)</label>', form, re.S)]
+    names += [tag(x) for x in re.findall(r"<label>([^<]+)<input", form)]
+    names += [tag(x) for x in re.findall(r"<option[^>]*>(.*?)</option>", form, re.S)]
+    for want in ("Views", "Agent", "Part list", "Effort", "Object name", "Number of views", "Auto", "Manual", "None",
+                 "VLM", "VLM, then I check", "I type them", "Articulated object", "Skip the split", "Parts, one per line",
+                 "Use LiDAR for metric scale", "Make a 360 video", "Review views before building", "Default", *steps.EFFORTS):
+        assert want in names, (want, names)
+    text = sections(HELP.read_text())
+    settings = " ".join(text[s] for s in ("settings", "parts", "agent", "lidar")).lower()
+    assert [n for n in names if n.lower() not in settings] == []
+    app = (STATIC / "app.js").read_text()
+    facts = app[app.index("async function renderResults"):app.index("// ---- 5a.")]
+    rows = set(re.findall(r'\["([A-Z][^"]*)", ', facts)) | set(re.findall(r"\[`([A-Z][^`$]*?) \$\{", facts))
+    for want in ("Metric scale", "Mask IoU", "Parts not split off", "Agent verdict", "Joints", "Joint changes", "Links",
+                 "Base", "Link masses", "Mass note", "Rounds", "Requirements", "Judge", "Surface retained", "Friction",
+                 "Joint of", "Requirement"):
+        assert want in rows, (want, rows)
+    page = " ".join(text.values())
+    assert [r for r in sorted(rows) if r not in page] == []
 
 
 def test_help_page_is_a_plain_page_with_every_section():

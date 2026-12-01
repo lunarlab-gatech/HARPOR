@@ -7,6 +7,7 @@ import trimesh
 from PIL import Image
 
 from harpor import frames
+from harpor.physics.align import read_glb
 from harpor.webapp import physics_auto as A
 
 H, W = 120, 160
@@ -168,8 +169,10 @@ def test_align_job_picks_the_glb_and_aligns_it(tmp_path, capsys):
 
 
 def test_align_job_refuses_an_agent_glb_of_another_size(tmp_path, capsys):
-    """The agent's GLB goes to physics only when it keeps the size of the GLB the agent started from (posed.glb;
-    controller.check_size). Else physics uses posed.glb."""
+    """The agent's GLB goes to physics only when it keeps the size of the GLB the agent started from (posed.glb,
+    or parts.glb for an articulated job; controller.check_size). Else physics uses that GLB."""
+    from harpor.agent.fake_agent import write_glb
+
     j = tmp_path / "job"
     write_run(j / "run", *plane_view())
     box_glb(j / "run" / "posed.glb")
@@ -189,6 +192,17 @@ def test_align_job_refuses_an_agent_glb_of_another_size(tmp_path, capsys):
     for scale, used in ((0.45, False), (0.55, True), (1.9, True), (2.1, False)):
         box_glb(exp / "001.glb", scale=scale)
         assert (A.pick_glb(j)[0] == exp / "001.glb") == used, scale
+
+    # An articulated job compares with the split parts, and falls back to them.
+    (j / "job.json").write_text(json.dumps({"articulated": True}))
+    write_glb(j / "run" / "parts.glb", "parts", 0.2)
+    write_glb(exp / "001.glb", "parts", 2.0)
+    (j / "agent" / "result.json").write_text(json.dumps({"source": "finish", "verdict": "articulated",
+                                                         "glb": "work/exports/001.glb"}))
+    g, rule = A.pick_glb(j)
+    assert g == j / "run" / "parts.glb" and "wrong size: every side of its box is at least 10 times" in rule
+    write_glb(exp / "001.glb", "parts", 0.2)
+    assert A.pick_glb(j)[0] == exp / "001.glb"
 
 
 def test_align_moves_vomps_materials_onto_the_aligned_mesh(tmp_path):
@@ -228,3 +242,77 @@ def test_align_job_needs_a_glb(tmp_path):
     write_run(tmp_path / "job" / "run", *plane_view())
     with pytest.raises(SystemExit, match="posed.glb is missing"):
         A.main(["align", "--job", str(tmp_path / "job")])
+
+
+def test_align_job_writes_the_links_of_an_articulated_job(tmp_path):
+    """An articulated job aligns its split parts (no agent result) or the agent's GLB with joints, and
+    writes one GLB per link for the material transfer; the joints go to frame S. A rigid job writes no links."""
+    from harpor.agent.fake_agent import write_glb
+    from harpor.parts.joints import mesh_nodes
+
+    j = tmp_path / "job"
+    write_run(j / "run", *plane_view())
+    box_glb(j / "run" / "posed.glb")
+    (j / "job.json").write_text(json.dumps({"articulated": True, "agent": "astra"}))
+    write_glb(j / "run" / "parts.glb", "parts", 0.2)
+    A.align_job(j)
+    up = json.loads((j / "physics" / "up.json").read_text())
+    assert up["glb"] == str(j / "run" / "parts.glb") and up["glb_rule"] == "no agent result"
+    rep = json.loads((j / "physics" / "aligned.json").read_text())
+    assert (rep["joints"], rep["links"], rep["fixed_base"]) == ({}, [], False)
+    links = sorted((j / "physics" / "links").glob("*.glb"))
+    assert [p.stem for p in links] == ["body", "lid"]
+    assert [mesh_nodes(read_glb(p)[0]) for p in links] == [["body"], ["lid"]]
+
+    hinge = {"version": 1, "frame": "W", "parent": "body", "type": "revolute", "origin": [0.0, -0.05, 0.1],
+             "axis": [1.0, 0.0, 0.0], "lower": 0.0, "upper": 1.0}
+    (j / "agent" / "s" / "work" / "exports").mkdir(parents=True)
+    write_glb(j / "agent" / "s" / "work" / "exports" / "001.glb", "parts", 0.2, joints={"lid": hinge})
+    (j / "agent" / "result.json").write_text(json.dumps({"source": "finish", "verdict": "articulated",
+                                                         "glb": "work/exports/001.glb"}))
+    A.align_job(j)
+    up = json.loads((j / "physics" / "up.json").read_text())
+    assert up["glb"].endswith("work/exports/001.glb") and "verdict articulated" in up["glb_rule"]
+    rep = json.loads((j / "physics" / "aligned.json").read_text())
+    T = np.array(rep["T_s_from_w"])
+    assert set(rep["joints"]) == {"lid"} and rep["joints"]["lid"]["frame"] == "S" and rep["links"] == ["body", "lid"]
+    assert np.allclose(rep["joints"]["lid"]["origin"], T[:3, :3] @ hinge["origin"] + T[:3, 3])
+    assert sorted(p.stem for p in (j / "physics" / "links").glob("*.glb")) == ["body", "lid"]
+
+    # The agent stage skipped (no result): the split parts again. A rigid job writes no links.
+    (j / "agent" / "result.json").unlink()
+    assert A.pick_glb(j) == (j / "run" / "parts.glb", "no agent result")
+    (j / "job.json").write_text(json.dumps({"articulated": False, "agent": "astra"}))
+    (j / "physics" / "links").rename(tmp_path / "old_links")
+    A.align_job(j)
+    assert json.loads((j / "physics" / "up.json").read_text())["glb"] == str(j / "run" / "posed.glb")
+    assert not (j / "physics" / "links").exists()
+
+
+def test_align_moves_vomps_materials_onto_each_link_of_an_articulated_job(tmp_path):
+    """An articulated job's align transfers VoMP's predictions of the whole object to each link GLB: the summary has
+    the links, which harpor.physics.mjcf reads, and their sum. Every link draws on the same predictions, so two links
+    that VoMP saw as one material get its density."""
+    from harpor.agent.fake_agent import write_glb
+
+    j = tmp_path / "job"
+    write_run(j / "run", *plane_view())
+    (j / "job.json").write_text(json.dumps({"articulated": True, "agent": "astra"}))
+    write_glb(j / "run" / "parts.glb", "parts", 0.2)
+    pose = {"rotation_wxyz": [1, 0, 0, 0], "translation": [0, 0, 0], "scale": [1, 1, 1]}
+    (j / "run" / "placement.json").write_text(json.dumps({"check": {"mean_mask_iou": 0.8}, "pose": pose}))
+    (j / "run" / "vomp").mkdir()
+    np.savez(j / "run" / "vomp" / "voxels.npz", centers=np.zeros((1, 3)), density=[600.0], youngs_modulus=[2e9],
+             poisson_ratio=[0.3])
+    (j / "run" / "vomp" / "summary.json").write_text(json.dumps({"config": "test", "seconds": {"predict": 1.0}}))
+    A.main(["align", "--job", str(j)])
+    s = json.loads((j / "physics" / "summary.json").read_text())
+    assert set(s["links"]) == {"body", "lid"} and s["rigid_body_covers"] == ["body", "lid"] and s["links_skipped"] == {}
+    assert s["median"]["density_kg_m3"] == 600.0 and s["config"] == "test" and "friction" not in s
+    assert all(rec["median"]["density_kg_m3"] == 600.0 for rec in s["links"].values())
+    assert s["rigid_body"]["mass"] == pytest.approx(sum(rec["rigid_body"]["mass"] for rec in s["links"].values()))
+    # The parts are a 0.2 m cube: the body three quarters of it, the lid a quarter.
+    assert s["links"]["body"]["rigid_body"]["mass"] == pytest.approx(600.0 * 0.2 ** 3 * 0.75, rel=0.1)
+    assert s["links"]["lid"]["rigid_body"]["mass"] == pytest.approx(600.0 * 0.2 ** 3 * 0.25, rel=0.1)
+    assert sorted(p.name for p in (j / "physics" / "vomp").iterdir()) == ["body", "lid"]
+    assert not (j / "physics" / "voxels.npz").exists()

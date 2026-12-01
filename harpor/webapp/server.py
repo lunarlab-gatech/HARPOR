@@ -36,7 +36,9 @@ Routes (JSON unless said otherwise; {id} is a job id):
                                       the agent's verdict, model and, for opus and fable, tokens and cost estimate
                                       ("agent_result"; "agent" is the job's choice: astra, opus, fable or none;
                                       it adds counts and surface, and a result in rounds also rounds and
-                                      candidate, controller.run_session), the
+                                      candidate; an articulation adds mode, joints_delivered, simulations,
+                                      requirements and judge, controller.run_session), "articulated",
+                                      "parts_mode" and "parts_review" (the job waits for its part list), the
                                       output files that exist and then the LiDAR points of the run's views
                                       (run/lidar/<i>.glb, by i) and, while the scale has failed, of the
                                       pool's views (lidar/cloud/<view>.glb, pool_clouds) as "files", their
@@ -73,8 +75,15 @@ Routes (JSON unless said otherwise; {id} is a job id):
                                       is analyzing, queued or running); a lidar stage that ran with it is
                                       stale, as after a PUT
   POST   /api/jobs/{id}/start         {mode, prompt, n_views, picks, view0, auto_continue, agent, api_key,
-                                      lidar?, turntable?} (agent astra: an OpenAI key; opus, fable: an
-                                      Anthropic key; none: no key, physics uses the Stage A mesh). lidar is null,
+                                      effort?, articulated?, parts_mode?, parts?, split?, lidar?, turntable?}
+                                      (agent astra: an OpenAI key; opus, fable: an Anthropic key; none: no
+                                      key, physics uses the Stage A mesh). effort (steps.EFFORTS, default
+                                      null: each model's own) is the effort of the job's model.
+                                      articulated (default false) builds an object with moving parts;
+                                      parts_mode (steps.PARTS_MODES, default vlm) says who lists them, and
+                                      parts is the typed list of mode user ([{name, parent, joint, count}],
+                                      checked with harpor.parts.propose); agent none means mode user. split
+                                      false skips the split of the mesh, and the agent cuts every part. lidar is null,
                                       {"topic": T}, a LiDAR topic of a rosbag job, or {"kind": "stray"}, the
                                       depth of a Stray Scanner capture, for the metric scale;
                                       jobs.lidar_settings checks it (400 with the reason). Without it a
@@ -82,7 +91,10 @@ Routes (JSON unless said otherwise; {id} is a job id):
                                       the other jobs get null. turntable (default false) renders a 360
                                       video of the object at the end (the turntable stage).
                                       lidar_geometry (off, inspect or sculpt; default the job's, else
-                                      inspect) is the agent's use of the measured LiDAR returns
+                                      inspect) is the agent's use of the measured LiDAR returns.
+                                      undistort (default false; a rosbag job whose calibration gives K, D
+                                      and distortion_model, else 400) makes the extract stage write
+                                      pinhole frames (video.undistortion)
   GET    /api/jobs/{id}/selection     selection.json with "sam3": the SAM 3 instances of every pool frame,
                                       and "lidar": the metric scale's record in short (lidar_compact) for a
                                       job with LiDAR, else null; its calibration_changed is true when the
@@ -93,9 +105,18 @@ Routes (JSON unless said otherwise; {id} is a job id):
                                       run that includes the lidar stage (from masks, or from lidar when the
                                       scale is stale) answers 400 when the job's LiDAR would fail that
                                       stage's checks, as for continue
+  GET    /api/jobs/{id}/parts         run/proposal.json ("proposal"), the job's parts settings, "waiting"
+                                      (the job waits for its part list), "photo" (view 0's SAM 3 check
+                                      image) and "checks" (the part masks' check images)
+  POST   /api/jobs/{id}/parts         {parts, api_key?}: only while the job waits for its part list (else
+                                      409); the list (400 with the reason when it breaks a rule) becomes
+                                      the confirmed list, and the build goes on from the parts stage
   POST   /api/jobs/{id}/continue      {agent?, api_key?, from?}: build on from sam3d, or retry from a
                                       stage ("frames": analyze the input again); another agent than the
-                                      job's reruns the agent stage and the stages after it. A run that
+                                      job's reruns the agent stage and the stages after it. While the job
+                                      waits for its part list, a continue without "from" confirms the
+                                      VLM's list as it is; a retry of a job that was cancelled at its
+                                      part list stops at the list again (it answers "from": "propose"). A run that
                                       starts at or before select (or from lidar, when the scale
                                       is stale: another calibration or estimator) needs the API key when
                                       the agent stage is done, since a done job has dropped it. A later
@@ -109,7 +130,7 @@ Routes (JSON unless said otherwise; {id} is a job id):
                                       lines of the running stage's log; id <stage>:<byte offset>, so a
                                       reconnect resumes with Last-Event-ID), "end" when the job stops
   GET    /api/jobs/{id}/file/{path}   only the paths that ALLOW matches; refined.glb is the agent's GLB
-                                      (steps.agent_glb), never the Stage A GLB, and
+                                      (steps.agent_glb), never the Stage A or split parts' GLB, and
                                       agent/evidence.json not when its source held the key (resolve). A Range
                                       request (a video's seek) gets 206 with Content-Range, and 416
                                       when it starts past the end (Starlette's FileResponse). HEAD gets the
@@ -120,9 +141,11 @@ to the sharpest frame within 0.25 s (frames/pool.json "picks"). The overrides na
 ("f00012").
 
 The API key of the job's agent (OpenAI for astra, Anthropic for opus and fable) arrives in the start,
-overrides and continue bodies. It is checked with jobs.check_key before anything runs and then lives
-only in the runner's memory (jobs.py). A job with "agent": "none" takes no key. Bodies are parsed by hand, and
-FastAPI's telemetry is off.
+overrides, parts and continue bodies. It is checked with jobs.check_key before anything runs and then lives
+only in the runner's memory (jobs.py). The VLM that lists the parts and the judge are the agent's model, so
+they take the same key. A job with "agent": "none" takes no key. Bodies are parsed by hand, and FastAPI's
+telemetry is off. Only the reason for a bad part list quotes the body: it names the parts, and it is cut to
+PART_REASON characters.
 """
 
 import argparse
@@ -152,21 +175,24 @@ ALLOW = re.compile(r"frames/thumbs/\d+\.jpg|frames/topic_previews/\d+\.jpg|frame
                    r"|pool/lidar\.json|lidar/check/f\d{5,9}\.jpg|lidar/cloud/f\d{5,9}\.glb"
                    r"|scene/sam3_\w+/check/[\w-]+\.jpg"
                    r"|run/input/images/\d{1,3}\.png|run/lidar/\d{1,3}\.glb|run/overlay_\d+\.png|run/posed\.glb"
+                   r"|run/parts\.glb|run/parts\.json|run/proposal\.json|run/parts/sam3/check/\w+\.jpg"
                    r"|refined\.glb|physics/aligned\.glb|turntable/turntable\.mp4"
                    r"|physics/summary\.json|physics/mjcf/mjcf\.json|physics/urdf/model\.urdf|run/placement\.json"
                    r"|selection\.json|results\.zip|agent/evidence\.json|logs/\w+\.log")
 TYPES = {".glb": "model/gltf-binary", ".jpg": "image/jpeg", ".png": "image/png", ".json": "application/json",
          ".zip": "application/zip", ".log": "text/plain; charset=utf-8", ".urdf": "application/xml",
          ".mp4": "video/mp4"}
-# mjcf.json and model.urdf exist for every job that got that far. pool/lidar.json only for a job with LiDAR.
+# run/parts.* exist only for an articulated job; mjcf.json and model.urdf for every job that got that far.
+# pool/lidar.json only for a job with LiDAR.
 # turntable/turntable.mp4 only when the job asked for the 360 video and its render worked. agent/evidence.json only
 # for an agent session that ran in rounds.
-OUTPUTS = ("run/posed.glb", "refined.glb", "physics/aligned.glb",
+OUTPUTS = ("run/posed.glb", "run/parts.glb", "run/parts.json", "refined.glb", "physics/aligned.glb",
            "turntable/turntable.mp4", "physics/summary.json", "physics/mjcf/mjcf.json",
            "physics/urdf/model.urdf", "run/placement.json", "selection.json", "pool/lidar.json", "agent/evidence.json",
            "results.zip")
 INSTANCE = re.compile(r"none|\d{1,3}(,\d{1,3})*")
 MAX_CALIBRATION = 64 << 10  # bytes of a calibration file
+PART_REASON = 200  # the longest reason for a bad part list (part_reason)
 CALIBRATION_SUFFIXES = (".yaml", ".yml", ".json")
 LIDAR_COUNTS = ("views", "views_with_points", "views_used", "outliers", "scattered", "few_points", "no_mask",
                 "no_samples")
@@ -358,6 +384,13 @@ def started_after(job, t):
     return min(runs) if runs else None
 
 
+def part_reason(e):
+    """The reason harpor.parts.propose gives for a bad part list. It quotes the parts, so every long quoted
+    value is shortened first (the rule after it stays), then the whole text is cut."""
+    text = re.sub(r"""(?:^|(?<=[\s(\[,:]))(['"])([^'"]{37})[^'"]{4,}\1(?=[\s,.;:)\]]|$)""", r"\1\2...\1", str(e))
+    return text if len(text) <= PART_REASON else text[:PART_REASON - 3] + "..."
+
+
 def sse(event, data, id=None):
     return (f"id: {id}\n" if id else "") + f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
@@ -365,7 +398,8 @@ def sse(event, data, id=None):
 def state(J, job):
     stages = [{k: v for k, v in s.items() if k != "seconds"} for s in jobs.progress(J)]
     return {"status": job["status"], "current": job["current"], "error": job["error"], "warnings": job["warnings"],
-            "key_ok": job["key_ok"], "agent": steps.agent(job), "stages": stages}
+            "key_ok": job["key_ok"], "agent": steps.agent(job), "articulated": steps.articulated(job),
+            "parts_mode": steps.parts_mode(job), "parts_review": steps.waits_for_parts(J, job), "stages": stages}
 
 
 def tick(J, cursor, last):
@@ -572,7 +606,10 @@ def make_app(cfg, token, key_dir=None):
     def get_job(job_id: str):
         J = job_dir(job_id)
         job = jobs.load(J)
-        job.update(kind=steps.source(job)["kind"], calibration=calibration_summary(job.get("calibration")), preview=preview_of(J))
+        # parts_review: the job waits for its part list.
+        job.update(kind=steps.source(job)["kind"], parts_mode=steps.parts_mode(job),
+                   parts_review=steps.waits_for_parts(J, job),
+                   calibration=calibration_summary(job.get("calibration")), preview=preview_of(J))
         # The scale was found with the job's calibration as it is now (steps.done compares their sha256), and by
         # this estimator (lidar_scale.VERSIONS, by source); lidar_stale says which of the two changed.
         ran = job["stages"]["lidar"]["status"] == "done"
@@ -588,9 +625,11 @@ def make_app(cfg, token, key_dir=None):
         if r and "result.json" in (r.get("key_found_in") or []):  # the agent's own text held the key
             r = {**r, "reason": "left out: the agent's result held the API key", "limitations": []}
         keys = ("source", "verdict", "reason", "limitations", "exit")
-        # turns, tokens and cost_usd are only in Claude's result, rounds and candidate only in one that ran in rounds
+        # turns, tokens and cost_usd are only in Claude's result, rounds and candidate only in one that ran in rounds,
+        # and mode, joints_delivered, simulations, requirements and judge only in an articulation's
         # (controller.run_session).
-        extra = ("agent", "model", "turns", "tokens", "cost_usd", "counts", "rounds", "candidate", "surface")
+        extra = ("agent", "model", "turns", "tokens", "cost_usd", "mode", "counts", "joints_delivered", "simulations",
+                 "rounds", "requirements", "judge", "candidate", "surface")
         job["agent_result"] = {**{k: r.get(k) for k in keys}, **{k: r[k] for k in extra if k in r}} if r else None
         return job
 
@@ -662,8 +701,33 @@ def make_app(cfg, token, key_dir=None):
         turntable = b.get("turntable", False)
         if type(turntable) is not bool:
             raise Bad(400, "turntable is true or false")
+        undistort = b.get("undistort", False)
+        if type(undistort) is not bool:
+            raise Bad(400, "undistort is true or false")
+        if undistort:
+            cal = job.get("calibration") or {}
+            if steps.source(job)["kind"] != "rosbag" or cal.get("K") is None or not cal.get("distortion_model") \
+                    or not any(cal.get("D") or []):
+                raise Bad(400, "undistort needs a rosbag job with a calibration that gives K, D and distortion_model")
         geometry = geometry_of(b, job)
         agent = agent_of(b)  # astra when the body names none
+        effort = b.get("effort")
+        try:
+            steps.effort({"effort": effort})
+        except ValueError as e:
+            raise Bad(400, str(e)) from None
+        if effort is not None and agent == "astra" and effort != "xhigh":
+            raise Bad(400, "astra's Codex session runs at xhigh; leave effort out or give xhigh")
+        articulated, parts = b.get("articulated", False), {"mode": b.get("parts_mode"), "list": b.get("parts") or []}
+        if not isinstance(parts["list"], list):
+            raise Bad(400, "parts is a list of parts")
+        if "split" in b:  # false: the agent cuts the parts, and the split of the mesh is skipped
+            parts["split"] = b["split"]
+        try:  # the settings the build would store; the typed list must pass harpor.parts.propose.validate
+            jobs.parts_settings({**job, "prompt": prompt.strip(), "agent": agent, "articulated": articulated,
+                                 "parts": parts})
+        except ValueError as e:
+            raise Bad(400, part_reason(e)) from None
         # A Stray job keeps its own setting (on when it was made) unless the body says otherwise.
         value = b.get("lidar") if "lidar" in b or steps.source(job)["kind"] != "stray" else steps.lidar(job)
         try:  # the LiDAR topic, its TF link (or the calibration) and the intrinsics
@@ -678,7 +742,8 @@ def make_app(cfg, token, key_dir=None):
         runner_call(runner.submit_build, job_id, key, checked_calibration=checked, mode=mode,
                     prompt=prompt.strip(), n_views=n_views, picks=picks if mode == "manual" else [], view0=view0,
                     auto_continue=auto_continue, agent=agent, overrides={"locked": [], "excluded": [], "instance": {}},
-                    lidar=lidar, turntable=turntable, lidar_geometry=geometry)
+                    lidar=lidar, turntable=turntable, lidar_geometry=geometry, undistort=undistort, effort=effort,
+                    articulated=articulated, parts=parts)
         return {"status": "queued", "key": msg}
 
     @app.post("/api/jobs/{job_id}/start")
@@ -703,8 +768,9 @@ def make_app(cfg, token, key_dir=None):
 
     def calibration_job(J, job_id):
         """The job.json of a rosbag job that may change its calibration now; 409 for another kind of input,
-        while its upload runs, and while it is analyzing, queued or running. The change calls it again under
-        runner.locked(), so that no Start comes between the check and the change."""
+        while its upload runs, while it is analyzing, queued or running, and while a job with LiDAR waits for its
+        part list: the stale scale would then block the list's confirmation (Runner.resume). The change calls it
+        again under runner.locked(), so that no Start comes between the check and the change."""
         if runner.uploading(job_id):
             raise Bad(409, "the job is still uploading")
         job = idle(J)
@@ -713,6 +779,9 @@ def make_app(cfg, token, key_dir=None):
             raise Bad(409, "a Stray Scanner capture needs no calibration: its depth is aligned with the color camera")
         if kind != "rosbag":
             raise Bad(409, "a calibration is for the LiDAR of a rosbag job; this job's input is a video")
+        if steps.lidar(job) is not None and steps.waits_for_parts(J, job):
+            raise Bad(409, "the job waits for its part list; confirm the list or cancel the job first, then change "
+                           "the calibration")
         return job
 
     def set_calibration(job_id, name, data, lidar_topic=None):
@@ -816,6 +885,40 @@ def make_app(cfg, token, key_dir=None):
     async def overrides(job_id: str, request: Request):
         return await run_in_threadpool(set_overrides, job_id, await body(request))
 
+    @app.get("/api/jobs/{job_id}/parts")
+    def get_parts(job_id: str):
+        J = job_dir(job_id)
+        job = jobs.load(J)
+        anchor = (read_json(J / "selection.json") or {}).get("anchor")  # run view 0, the photo the VLM sees
+        photo = f"scene/sam3_{job['slug']}/check/{anchor}.jpg" if job.get("slug") and isinstance(anchor, str) else None
+        checks = sorted((J / "run" / "parts" / "sam3" / "check").glob("*.jpg"), key=lambda p: (len(p.stem), p.stem))
+        return {"articulated": steps.articulated(job), "noun": job["prompt"],
+                "parts": {**(job.get("parts") or jobs.PARTS), "mode": steps.parts_mode(job)},
+                "waiting": steps.waits_for_parts(J, job), "proposal": read_json(J / "run" / "proposal.json"),
+                "photo": photo if photo and resolve(J, photo) else None,
+                "checks": [rel for rel in (p.relative_to(J).as_posix() for p in checks) if resolve(J, rel)]}
+
+    def set_parts(job_id, b):
+        from harpor.parts import propose
+
+        J = job_dir(job_id)
+        job = idle(J)
+        if not steps.waits_for_parts(J, job):
+            raise Bad(409, "the job does not wait for its part list")
+        if not isinstance(b.get("parts"), list):
+            raise Bad(400, "parts is a list of parts")
+        try:
+            parts = propose.validate(b["parts"], job["prompt"])
+        except ValueError as e:
+            raise Bad(400, part_reason(e)) from None
+        key = held_key(job_id, b, steps.agent(job))  # the agent stage runs after the parts
+        first = runner_call(runner.resume, job_id, "parts", key, confirm_parts=True, parts_list=parts)
+        return {"status": "queued", "from": first}
+
+    @app.post("/api/jobs/{job_id}/parts")
+    async def parts(job_id: str, request: Request):
+        return await run_in_threadpool(set_parts, job_id, await body(request))
+
     def held_key(job_id, b, agent):
         """The body's API key for agent (checked), else None; 400 when the server holds none for the job."""
         key = (b.get("api_key") or None) if agent != "none" else None  # no key when the agent is off
@@ -860,9 +963,11 @@ def make_app(cfg, token, key_dir=None):
             key = held_key(job_id, b, agent)
         elif key is not None:
             check_key(key, agent)
-        first = runner_call(runner.resume, job_id, first, key, agent=agent, checked_calibration=checked,
-                            **({"lidar_geometry": geometry} if changed_mode else {}))
-        # from: the agent stage when the agent changed
+        # Build while the job waits for its part list confirms the VLM's list as it is.
+        confirm = steps.waits_for_parts(J, job) and not b.get("from")
+        first = runner_call(runner.resume, job_id, first, key, confirm_parts=confirm, agent=agent,
+                            checked_calibration=checked, **({"lidar_geometry": geometry} if changed_mode else {}))
+        # from: the agent stage when the agent changed, parts when the list was confirmed
         return {"status": "queued", "from": first}
 
     @app.post("/api/jobs/{job_id}/continue")

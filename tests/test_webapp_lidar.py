@@ -1528,3 +1528,24 @@ def shutil_rmtree(path):
     import shutil
 
     shutil.rmtree(path)
+
+
+def test_undistorted_frames_project_with_their_pinhole_k(tmp_path):
+    """A job that undistorts (job.json "undistort") projects with frames/undistort.json's pinhole K and no
+    distortion, as long as the record is of the job's calibration; another calibration's record fails."""
+    J = tmp_path
+    (J / "frames").mkdir()
+    job = {"undistort": True}
+    assert L.undistorted(J, {"undistort": False}, "abc") is None
+    with pytest.raises(L.Failed, match="build again from extract"):
+        L.undistorted(J, job, "abc")
+    rec = {"version": steps.UNDISTORT_VERSION, "K": [[50.0, 0, 39.5], [0, 50.0, 29.5], [0, 0, 1]], "size": [80, 60],
+           "calibration_sha256": "abc"}
+    (J / "frames" / "undistort.json").write_text(json.dumps(rec))
+    assert L.undistorted(J, job, "abc") == rec
+    with pytest.raises(L.Failed, match="build again from extract"):
+        L.undistorted(J, job, "other")
+    cal = {"K": [[60.0, 0, 40], [0, 60.0, 30], [0, 0, 1]], "D": [0.1, 0, 0, 0], "distortion_model": "equidistant"}
+    intr = L.intrinsics(None, "/cam", None, cal, "c.yaml", (80, 60), [], rec)
+    assert intr["K"] == rec["K"] and intr["D"] == [] and intr["model"] is None and intr["size"] == [80, 60]
+    assert intr["source"].startswith("undistorted frames (frames/undistort.json, from calibration c.yaml: K and D")
